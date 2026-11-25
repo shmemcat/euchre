@@ -12,6 +12,7 @@ playwright-report/
 test-results/
 .local/
 docs/
+/AGENTS.md
 
 api/.venv/
 __pycache__/
