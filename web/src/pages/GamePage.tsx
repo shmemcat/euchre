@@ -5,6 +5,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { faCrown, faRobot } from "@fortawesome/pro-solid-svg-icons";
 import { Navbar } from "@/components/Navbar";
+import { ArtistSignatureLink } from "@/components/ArtistSignatureLink";
 import { Button, MenuLink } from "@/components/Buttons";
 import { Card, SuitIcon } from "@/components/Card";
 import { EuchreLogo } from "@/components/EuchreLogo";
@@ -283,6 +284,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
                {resumeError && <p role="alert">{resumeError}</p>}
                <MenuLink to="/play" name="Create Game" />
             </div>
+            <ArtistSignatureLink />
          </main>
       );
    const humanTurn = !spectating && game.turn === 0;
@@ -735,6 +737,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
                   </p>
                )}
             </div>
+            <ArtistSignatureLink />
          </main>
          {leaving && !online && (
             <Modal title="Concede the game?" onClose={() => setLeaving(false)}>

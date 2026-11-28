@@ -5,6 +5,7 @@ import { faCards } from "@fortawesome/pro-regular-svg-icons";
 import { Navbar } from "@/components/Navbar";
 import { EuchreLogo } from "@/components/EuchreLogo";
 import { MenuLink } from "@/components/Buttons";
+import { ArtistSignatureLink } from "@/components/ArtistSignatureLink";
 import containers from "@/styles/containers.module.css";
 export default function Home() {
    return (
@@ -57,6 +58,7 @@ export default function Home() {
             >
                <FontAwesomeIcon icon={faCards} />
             </motion.a>
+            <ArtistSignatureLink />
          </main>
       </>
    );
