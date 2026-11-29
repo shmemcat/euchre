@@ -501,6 +501,10 @@
       background-color: transparent;
    }
 
+   .artist-signature-link {
+      display: none;
+   }
+
    .create-button-container {
       flex-direction: column;
    }
