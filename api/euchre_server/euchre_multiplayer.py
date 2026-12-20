@@ -1026,12 +1026,17 @@ def register_euchre_socket(socketio, app):
                         raise ValueError("The table changed. Please try again.")
                     action = data.get("action")
                     if g["phase"] == "round_complete":
+                        hand_bound = (
+                            data.get("gameId") == g["id"]
+                            and data.get("handNumber") == g["handNumber"]
+                            if ("gameId" in data or "handNumber" in data)
+                            else action_is_current(table, token, data)
+                        )
                         if (
                             index is None
                             or table["seats"][index].get("bot")
                             or action != dict(type="advance")
-                            or data.get("gameId") != g["id"]
-                            or data.get("handNumber") != g["handNumber"]
+                            or not hand_bound
                         ):
                             raise ValueError("This hand has changed. Please try again.")
                         # Ready clicks can arrive together using the same revision.
@@ -1113,15 +1118,58 @@ def register_euchre_socket(socketio, app):
                     error="The table could not save that change. Please reconnect and try again.",
                 )
 
-    # A waiting room has no lifetime beyond its connected viewers or worker.
+    def schedule_startup_lobby_expiry(code, delay):
+        marker = object()
+        _empty_lobbies[code] = marker
+
+        def close_if_abandoned():
+            socketio.sleep(delay)
+            with app.app_context(), _lock:
+                if _empty_lobbies.get(code) is not marker:
+                    return
+                _empty_lobbies.pop(code, None)
+                if any(c.get("code") == code for c in _clients.values()):
+                    return
+                try:
+                    current = get_table(code)
+                except ValueError:
+                    return
+                if current["status"] == "closed" or (
+                    current.get("game") and current["game"]["phase"] != "game_over"
+                ):
+                    return
+                current["status"] = "closed"
+                changed(current)
+
+        socketio.start_background_task(close_if_abandoned)
+
+    # Preserve recently active waiting rooms across brief restarts for the
+    # normal reconnect grace window; close older abandoned lobbies immediately.
     with app.app_context():
         from euchre_server.schema import schema_ready
+        from euchre_server.storage_cleanup import table_status_expr
+
         if schema_ready():
-            for row in EuchreTable.query.all():
+            now = time.time()
+            dirty = False
+            for row in EuchreTable.query.filter(
+                table_status_expr() != "closed"
+            ).all():
                 snapshot = json.loads(row.snapshot)
-                if snapshot.get("status") != "closed" and (not snapshot.get("game") or snapshot["game"]["phase"] == "game_over"):
-                    snapshot["status"] = "closed"
-                    snapshot.setdefault("_closed_at", time.time())
-                    row.updated_at = utcnow()
-                    row.snapshot = json.dumps(snapshot)
-            db.session.commit()
+                if snapshot.get("status") != "closed" and (
+                    not snapshot.get("game")
+                    or snapshot["game"]["phase"] == "game_over"
+                ):
+                    age = now - snapshot.get("touched", 0)
+                    if age >= LOBBY_RECONNECT_SECONDS:
+                        snapshot["status"] = "closed"
+                        snapshot.setdefault("_closed_at", now)
+                        row.updated_at = utcnow()
+                        row.snapshot = json.dumps(snapshot)
+                        dirty = True
+                    else:
+                        schedule_startup_lobby_expiry(
+                            row.code, max(0, LOBBY_RECONNECT_SECONDS - age)
+                        )
+            if dirty:
+                db.session.commit()

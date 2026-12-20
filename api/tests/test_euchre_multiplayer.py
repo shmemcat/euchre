@@ -1619,3 +1619,78 @@ def test_rematch_clears_bot_seats_including_departed_human_names(tables):
     assert table["seats"][3] is None
     assert table["seats"][0]["name"] == "Host"
     assert table["seats"][2]["name"] == "Partner Pat"
+
+
+def test_restart_preserves_recent_waiting_lobby_and_closes_stale_ones(
+    app, existing_user, tmp_path
+):
+    from euchre_server import create_app
+    from euchre_server import euchre_multiplayer as mp
+    from euchre_server.extensions import db
+    from euchre_server.models import EuchreTable
+    from euchre_server.schema import upgrade_schema
+    from sqlalchemy import text
+    from tests.conftest import CSRF
+
+    config = {
+        **app.config,
+        "SQLALCHEMY_DATABASE_URI": f"sqlite:///{tmp_path / 'restart.sqlite'}",
+    }
+    peer = app.extensions["accounts"]
+    first = create_app(config, accounts=peer)
+    with first.app_context():
+        db.session.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY)"))
+        db.session.execute(text("INSERT INTO users (id) VALUES (42)"))
+        db.session.commit()
+        upgrade_schema()
+        http = first.test_client()
+        sign_in(http)
+        sock = first.extensions["socketio"].test_client(
+            first, namespace=mp.NS, flask_test_client=http, auth={"csrf": CSRF}
+        )
+        created = cmd(sock, "create")
+        assert created["ok"]
+        code, token = created["code"], created["token"]
+        assert cmd(sock, "name", name="Saved Stars")["ok"]
+        fresh_before = json.loads(db.session.get(EuchreTable, code).snapshot)
+
+        # Insert an abandoned waiting lobby older than LOBBY_RECONNECT_SECONDS.
+        stale_snapshot = copy.deepcopy(fresh_before)
+        stale_snapshot["code"] = "STALE1"
+        stale_snapshot["touched"] = mp.time.time() - mp.LOBBY_RECONNECT_SECONDS - 5
+        db.session.add(
+            EuchreTable(code="STALE1", snapshot=json.dumps(stale_snapshot))
+        )
+        db.session.commit()
+        sock.disconnect(namespace=mp.NS)
+
+    restarted = create_app(config, accounts=peer)
+    with restarted.app_context():
+        assert json.loads(db.session.get(EuchreTable, code).snapshot) == fresh_before
+        assert json.loads(db.session.get(EuchreTable, "STALE1").snapshot)["status"] == "closed"
+        http2 = restarted.test_client()
+        sign_in(http2)
+        sock2 = restarted.extensions["socketio"].test_client(
+            restarted, namespace=mp.NS, flask_test_client=http2, auth={"csrf": CSRF}
+        )
+        assert cmd(sock2, "watch", code=code, token=token)["ok"]
+        assert state(sock2)["lobby"]["teams"][0]["name"] == "Saved Stars"
+        assert code not in mp._empty_lobbies
+        sock2.disconnect(namespace=mp.NS)
+
+
+def test_round_complete_accepts_legacy_exact_revision_and_rejects_stale(tables):
+    connect, tasks, mp = tables
+    host = connect()
+    code = cmd(host, "create", name="Host")["code"]
+    assert cmd(host, "start")["ok"]
+    table = mp.get_table(code)
+    summary = passed_out(table)
+    assert not cmd(
+        host, "action", action=dict(type="advance"), revision=table["revision"] - 1
+    )["ok"]
+    assert cmd(
+        host, "action", action=dict(type="advance"), revision=table["revision"]
+    )["ok"]
+    assert table["game"]["phase"] == "bidding1"
+    assert table["game"]["handNumber"] == summary["handNumber"] + 1
