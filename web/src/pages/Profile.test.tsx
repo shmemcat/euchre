@@ -128,3 +128,11 @@ describe("Leaderboard placeholder", () => {
       ).toBeInTheDocument();
    });
 });
+
+it("resolves seal and unicorn profile icons without falling back to user", async () => {
+   const { getProfileIcon, PROFILE_ICONS } = await import("@/lib/profileIcons");
+   expect(getProfileIcon("seal").iconName).toBe("seal");
+   expect(getProfileIcon("unicorn").iconName).toBe("unicorn");
+   expect(PROFILE_ICONS.some((e) => e.key === "seal" && e.category === "Symbols")).toBe(true);
+   expect(PROFILE_ICONS.some((e) => e.key === "unicorn" && e.category === "Animals")).toBe(true);
+});

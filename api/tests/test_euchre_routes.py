@@ -13,12 +13,7 @@ NOW = datetime(2026, 10, 21, 12)
 def fixed_time(monkeypatch):
     import euchre_server.euchre_routes as routes
 
-    class Clock(datetime):
-        @classmethod
-        def utcnow(cls):
-            return NOW
-
-    monkeypatch.setattr(routes, "datetime", Clock)
+    monkeypatch.setattr(routes, "utcnow", lambda: NOW)
 
 
 def result(game_id="game-1", **changes):

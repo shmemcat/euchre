@@ -136,6 +136,15 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
       card: CardCode;
    } | null>(null);
    const lastSound = useRef("");
+   const botWorker = useRef<Worker | null>(null);
+   const botRequestId = useRef(0);
+   useEffect(
+      () => () => {
+         botWorker.current?.terminate();
+         botWorker.current = null;
+      },
+      []
+   );
    useEffect(() => {
       // Keep the mini-hand opacity transitions on the opening's pause clock.
       boardRef.current?.querySelectorAll(".hidden-hand").forEach((hand) => {
@@ -225,14 +234,13 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
          return;
       const observation = observe(game);
       let disposed = false;
-      let worker: Worker | undefined;
       let timer = 0;
       let watchdog = 0;
+      const requestId = ++botRequestId.current;
       const begin = performance.now();
       const deliver = (action: Action) => {
          if (disposed) return;
          clearTimeout(watchdog);
-         worker?.terminate();
          timer = window.setTimeout(() => {
             if (!disposed) {
                setBotError("");
@@ -241,20 +249,28 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
          }, Math.max(0, delay - (performance.now() - begin)));
       };
       const fallback = () => {
-         worker?.terminate();
+         botWorker.current?.terminate();
+         botWorker.current = null;
          deliver(mediumAction(observation));
       };
       try {
-         worker = new Worker(
-            new URL("../game/bot.worker.ts", import.meta.url),
-            { type: "module" }
-         );
+         const worker =
+            botWorker.current ??
+            (botWorker.current = new Worker(
+               new URL("../game/bot.worker.ts", import.meta.url),
+               { type: "module" }
+            ));
          worker.onmessage = (event) => {
+            if (
+               disposed ||
+               (event.data.id !== undefined && event.data.id !== requestId)
+            )
+               return;
             if (event.data.action) deliver(event.data.action);
             else fallback();
          };
          worker.onerror = fallback;
-         worker.postMessage({ id: 1, observation });
+         worker.postMessage({ id: requestId, observation });
          watchdog = window.setTimeout(() => {
             setBotError("Retrying…");
             fallback();
@@ -266,7 +282,6 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
          disposed = true;
          clearTimeout(timer);
          clearTimeout(watchdog);
-         worker?.terminate();
       };
    }, [game, act, delay, paused, opening.busy, online]);
    if (!game)

@@ -298,3 +298,22 @@ def test_remote_read_only_lookups_retry_interrupted_responses(app, monkeypatch):
     with app.test_request_context(), pytest.raises(AccountsUnavailable):
         peer.legacy_user("another-credential")
     assert len(bad_attempts) == 1
+
+
+def test_socketio_buffer_limit_localhost_origins_and_saved_game_rate_limits(app):
+    assert app.extensions["socketio"].server.eio.max_http_buffer_size == 32 * 1024
+    peer = RemoteAccounts("http://accounts.invalid", "euchre-game", "r" * 40)
+    for port in (3000, 3001, 3002, 3003, 3004):
+        with app.test_request_context(headers={"Origin": f"http://localhost:{port}"}):
+            assert peer.valid_origin() is True
+    with app.test_request_context(headers={"Origin": "http://localhost:3005"}):
+        assert peer.valid_origin() is False
+
+    bound = app.extensions["cards_limiter"]
+    for endpoint in (
+        "euchre_stats.saved_game",
+        "euchre_stats.saved_game_list",
+        "euchre_stats.save_game",
+        "euchre_stats.saved_guest_lobbies",
+    ):
+        assert bound.limit_manager.resolve_limits(app, endpoint)

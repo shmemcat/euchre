@@ -1486,23 +1486,29 @@ describe("Quiet Table game controls", () => {
       ).not.toBeInTheDocument();
    });
 
-   it("pauses a pending bot action while match details are expanded", () => {
+   it("pauses a pending bot action while match details are expanded and reuses one worker", () => {
       vi.useFakeTimers();
-      board(fixture({ turn: 1 }));
+      const view = board(fixture({ turn: 1 }));
+      expect(workers).toHaveLength(1);
       act(() => workers[0].onmessage?.({ data: { action: { type: "pass" } } }));
       fireEvent.click(screen.getByRole("button", { name: "Match details" }));
       act(() => vi.advanceTimersByTime(1500));
       expect(takeAction).not.toHaveBeenCalled();
-      expect(workers[0].terminate).toHaveBeenCalled();
+      expect(workers).toHaveLength(1);
+      expect(workers[0].terminate).not.toHaveBeenCalled();
       fireEvent.pointerDown(document.body);
+      expect(workers).toHaveLength(1);
+      expect(workers[0].postMessage).toHaveBeenCalledTimes(2);
       act(() =>
-         workers.at(-1)!.onmessage?.({ data: { action: { type: "pass" } } })
+         workers[0].onmessage?.({ data: { action: { type: "pass" } } })
       );
       act(() => vi.advanceTimersByTime(1500));
       expect(screen.getByText("Passed")).toBeInTheDocument();
       expect(takeAction).not.toHaveBeenCalled();
       act(() => vi.advanceTimersByTime(1250));
       expect(takeAction).toHaveBeenCalledWith({ type: "pass" });
+      view.unmount();
+      expect(workers[0].terminate).toHaveBeenCalledOnce();
    });
 
    it("prompts the dealer to discard even when sitting out on partner's lone order-up", () => {

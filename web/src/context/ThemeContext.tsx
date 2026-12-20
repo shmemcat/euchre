@@ -1,7 +1,9 @@
 import {
    createContext,
+   useCallback,
    useContext,
    useEffect,
+   useMemo,
    useState,
    type ReactNode,
 } from "react";
@@ -22,16 +24,18 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
    useEffect(() => {
       document.documentElement.dataset.theme = theme;
    }, [theme]);
-   const toggle = () => {
-      const next = theme === "light" ? "dark" : "light";
-      setTheme(next);
-      writeStorage("cards.theme.v1", next);
-   };
-   return (
-      <Context.Provider value={{ resolvedTheme: theme, toggle }}>
-         {children}
-      </Context.Provider>
+   const toggle = useCallback(() => {
+      setTheme((current) => {
+         const next = current === "light" ? "dark" : "light";
+         writeStorage("cards.theme.v1", next);
+         return next;
+      });
+   }, []);
+   const value = useMemo(
+      () => ({ resolvedTheme: theme, toggle }),
+      [theme, toggle]
    );
+   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useTheme() {
    const value = useContext(Context);

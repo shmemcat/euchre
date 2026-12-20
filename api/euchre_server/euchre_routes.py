@@ -12,6 +12,7 @@ from euchre_server.extensions import db, limiter
 from euchre_server.models import EuchreGameResult, EuchreAchievementState
 from euchre_server.achievements import HAND_UNLOCKS
 from euchre_server.saved_games import register_saved_games
+from euchre_server.time_utils import utcnow
 
 euchre_bp = Blueprint("euchre_stats", __name__, url_prefix="/account/euchre")
 euchre_bp.before_request(protect_account)
@@ -132,7 +133,7 @@ def save_results():
     values = data.get("results")
     if not isinstance(values, list) or not 1 <= len(values) <= 40:
         return jsonify(error="Submit between 1 and 40 game results."), 400
-    now = datetime.utcnow()
+    now = utcnow()
     try:
         parsed = {}
         for value in values:
@@ -227,27 +228,70 @@ def leaderboard():
         return jsonify(monthly=[], all_time=achievement_rankings())
     if category not in BOT_DIFFICULTIES | {"multiplayer"}:
         return jsonify(error="Choose a valid leaderboard category."), 400
-    now = datetime.utcnow()
+    now = utcnow()
     return jsonify(
         monthly=rankings(category, now, monthly=True), all_time=rankings(category, now)
     )
 
 
 def achievement_rankings():
-    from collections import defaultdict
+    from itertools import groupby
     from .achievement_counts import achievement_count
 
-    results = defaultdict(list)
-    for row in EuchreGameResult.query.filter(EuchreGameResult.completed_at <= datetime.utcnow()).yield_per(200):
-        results[row.user_id].append(row)
+    now = utcnow()
     extras = {row.user_id: row.unlocks for row in EuchreAchievementState.query.all()}
-    counts = {uid: achievement_count(results[uid], extras.get(uid, [])) for uid in results.keys() | extras.keys()}
-    profiles = accounts().public_profiles([uid for uid, count in counts.items() if count > 0])
-    visible = [(profiles[uid], count) for uid, count in counts.items()
-               if count > 0 and uid in profiles and profiles[uid].email_verified]
+    counts = {}
+    stream = (
+        db.session.query(
+            EuchreGameResult.user_id,
+            EuchreGameResult.game_id,
+            EuchreGameResult.completed_at,
+            EuchreGameResult.difficulty,
+            EuchreGameResult.won,
+            EuchreGameResult.conceded,
+            EuchreGameResult.score,
+            EuchreGameResult.opponent_score,
+            EuchreGameResult.marches,
+            EuchreGameResult.loners,
+            EuchreGameResult.euchres,
+            EuchreGameResult.achievement_data,
+        )
+        .filter(
+            EuchreGameResult.conceded.is_(False),
+            EuchreGameResult.completed_at <= now,
+        )
+        .order_by(
+            EuchreGameResult.user_id,
+            EuchreGameResult.completed_at,
+            EuchreGameResult.game_id,
+        )
+        .yield_per(500)
+    )
+    for uid, group in groupby(stream, key=lambda r: r.user_id):
+        count = achievement_count(list(group), extras.get(uid, ()))
+        if count > 0:
+            counts[uid] = count
+    for uid, unlocks in extras.items():
+        if uid not in counts:
+            count = achievement_count((), unlocks)
+            if count > 0:
+                counts[uid] = count
+    profiles = accounts().public_profiles(list(counts))
+    visible = [
+        (profiles[uid], count)
+        for uid, count in counts.items()
+        if uid in profiles and profiles[uid].email_verified
+    ]
     visible.sort(key=lambda item: (-item[1], item[0].username.lower(), item[0].id))
-    return [dict(rank=i + 1, username=user.username, profile_icon=user.profile_icon, achievement_count=count)
-            for i, (user, count) in enumerate(visible[:10])]
+    return [
+        dict(
+            rank=i + 1,
+            username=user.username,
+            profile_icon=user.profile_icon,
+            achievement_count=count,
+        )
+        for i, (user, count) in enumerate(visible[:10])
+    ]
 
 
 @euchre_bp.get("/multiplayer-results")

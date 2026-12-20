@@ -3,12 +3,13 @@
 import hashlib
 import json
 import time
-from datetime import datetime, timezone
+from datetime import timezone
 
 from sqlalchemy import cast, func
 
 from .extensions import db
 from .models import EuchreGameResult, EuchreSavedGame, EuchreTable
+from .time_utils import utcfromtimestamp
 
 RETENTION_SECONDS = 24 * 60 * 60
 CLEANUP_INTERVAL_SECONDS = 60 * 60
@@ -27,20 +28,23 @@ def visible_game(game):
     return None if is_pruned(game) else game
 
 
-def open_table_count():
-    status = (
+def table_status_expr():
+    return (
         cast(EuchreTable.snapshot, db.JSON)["status"].as_string()
         if db.engine.dialect.name == "postgresql"
         else func.json_extract(EuchreTable.snapshot, "$.status")
     )
-    return EuchreTable.query.filter(status != "closed").count()
+
+
+def open_table_count():
+    return EuchreTable.query.filter(table_status_expr() != "closed").count()
 
 
 def cleanup_closed_games(now=None, *, limit=200):
     from . import euchre_multiplayer as mp
 
     now = time.time() if now is None else now
-    cutoff = datetime.utcfromtimestamp(now - RETENTION_SECONDS)
+    cutoff = utcfromtimestamp(now - RETENTION_SECONDS)
     bots = tables = pending = 0
     saved = EuchreSavedGame.query.filter(
         EuchreSavedGame.updated_at <= cutoff,

@@ -1,8 +1,10 @@
 import type { TurnSoundUpdate } from "@/lib/turnSound";
 import {
    createContext,
+   useCallback,
    useContext,
    useEffect,
+   useMemo,
    useState,
    type ReactNode,
 } from "react";
@@ -67,7 +69,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
          window.removeEventListener("pageshow", refresh);
       };
    }, []);
-   const login = async (username: string, password: string) => {
+   const login = useCallback(async (username: string, password: string) => {
       if (!client) return;
       setError("");
       setLoading(true);
@@ -79,8 +81,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } finally {
          setLoading(false);
       }
-   };
-   const logout = async () => {
+   }, []);
+   const logout = useCallback(async () => {
       if (!client) return;
       setError("");
       setLoading(true);
@@ -92,50 +94,66 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       } finally {
          setLoading(false);
       }
-   };
-   const updateProfile = async (data: {
-      profile_icon?: string;
-      email?: string;
-      turn_sound?: TurnSoundUpdate & { game: "golf" | "euchre" | "hearts" };
-   }) => {
-      if (!client) throw new Error("Accounts are not configured.");
-      const fresh = await client.session();
-      if (!session.user || fresh.user?.id !== session.user.id) {
-         setSession(fresh);
-         throw new Error("Your account changed. Please refresh and try again.");
-      }
-      const next = await client.profile(data, fresh.csrf_token);
-      setSession(next);
-      return next;
-   };
-   const deleteAccount = async (password: string) => {
-      if (!client) throw new Error("Accounts are not configured.");
-      const fresh = await client.session();
-      if (!session.user || fresh.user?.id !== session.user.id) {
-         setSession(fresh);
-         throw new Error("Your account changed. Please refresh and try again.");
-      }
-      const next = await client.deleteAccount(password, fresh.csrf_token);
-      setError("");
-      setSession(next);
-      return next;
-   };
-   return (
-      <Context.Provider
-         value={{
-            user: session.user,
-            configured: !!client,
-            loading,
-            error,
-            login,
-            logout,
-            updateProfile,
-            deleteAccount,
-         }}
-      >
-         {children}
-      </Context.Provider>
+   }, []);
+   const updateProfile = useCallback(
+      async (data: {
+         profile_icon?: string;
+         email?: string;
+         turn_sound?: TurnSoundUpdate & { game: "golf" | "euchre" | "hearts" };
+      }) => {
+         if (!client) throw new Error("Accounts are not configured.");
+         const fresh = await client.session();
+         if (!session.user || fresh.user?.id !== session.user.id) {
+            setSession(fresh);
+            throw new Error(
+               "Your account changed. Please refresh and try again."
+            );
+         }
+         const next = await client.profile(data, fresh.csrf_token);
+         setSession(next);
+         return next;
+      },
+      [session.user]
    );
+   const deleteAccount = useCallback(
+      async (password: string) => {
+         if (!client) throw new Error("Accounts are not configured.");
+         const fresh = await client.session();
+         if (!session.user || fresh.user?.id !== session.user.id) {
+            setSession(fresh);
+            throw new Error(
+               "Your account changed. Please refresh and try again."
+            );
+         }
+         const next = await client.deleteAccount(password, fresh.csrf_token);
+         setError("");
+         setSession(next);
+         return next;
+      },
+      [session.user]
+   );
+   const value = useMemo(
+      () => ({
+         user: session.user,
+         configured: !!client,
+         loading,
+         error,
+         login,
+         logout,
+         updateProfile,
+         deleteAccount,
+      }),
+      [
+         session.user,
+         loading,
+         error,
+         login,
+         logout,
+         updateProfile,
+         deleteAccount,
+      ]
+   );
+   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useAuth() {
    const value = useContext(Context);

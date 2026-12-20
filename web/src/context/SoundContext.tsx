@@ -3,6 +3,7 @@ import {
    useCallback,
    useContext,
    useEffect,
+   useMemo,
    useRef,
    useState,
    type ReactNode,
@@ -117,6 +118,7 @@ export function SoundProvider({ children }: { children: ReactNode }) {
    const resumeMusic = useCallback(() => {
       const audio = track.current;
       if (audio && !audio.playing()) {
+         if (audio.state() === "unloaded") audio.load();
          musicId.current = audio.play(musicId.current);
       }
    }, []);
@@ -124,12 +126,24 @@ export function SoundProvider({ children }: { children: ReactNode }) {
    musicEnabled.current = music;
    const musicLevel = useRef(musicVolume);
    musicLevel.current = musicVolume;
+   const sfxCache = useRef(new Map<string, HTMLAudioElement>());
    const play = useCallback(
       (sound: Sound) => {
          if (muted) return;
          const files = FILES[sound];
          const file = files[Math.floor(Math.random() * files.length)];
-         const audio = new Audio(asset(`sounds/${file}.mp3`));
+         const src = asset(`sounds/${file}.mp3`);
+         let audio = sfxCache.current.get(src);
+         if (!audio) {
+            audio = new Audio(src);
+            sfxCache.current.set(src, audio);
+         } else {
+            try {
+               audio.currentTime = 0;
+            } catch {
+               // Ignore media elements that are not seekable yet.
+            }
+         }
          audio.volume = volume;
          void audio.play().catch(() => {});
       },
@@ -146,7 +160,7 @@ export function SoundProvider({ children }: { children: ReactNode }) {
          const audio = new Howl({
             src: [asset(`music/${file}`)],
             loop: false,
-            preload: true,
+            preload: musicEnabled.current,
             volume: musicLevel.current,
             onplay: () => {
                if (
@@ -162,6 +176,7 @@ export function SoundProvider({ children }: { children: ReactNode }) {
                audio.unload();
                const next = loadNextTrack();
                if (musicEnabled.current && ownsMusic.current) {
+                  if (next.state() === "unloaded") next.load();
                   musicId.current = next.play();
                }
             },
@@ -201,39 +216,47 @@ export function SoundProvider({ children }: { children: ReactNode }) {
       // Persist the migrated music level before the effects slider changes.
       writeStorage(MUSIC_VOLUME_KEY, musicVolume);
    }, [musicVolume]);
-   const setMuted = (value: boolean) => {
+   const setMuted = useCallback((value: boolean) => {
       setMutedState(value);
       writeStorage("euchre.muted.v1", value);
-   };
-   const setMusic = (value: boolean) => {
+   }, []);
+   const setMusic = useCallback((value: boolean) => {
       setMusicState(value);
       writeStorage("euchre.music.v1", value);
-   };
-   const setVolume = (value: number) => {
+   }, []);
+   const setVolume = useCallback((value: number) => {
       const next = clampVolume(value);
       setVolumeState(next);
       writeStorage("euchre.volume.v1", next);
-   };
-   const setMusicVolume = (value: number) => {
+   }, []);
+   const setMusicVolume = useCallback((value: number) => {
       setMusicVolumeState(clampVolume(value));
-   };
-   return (
-      <Context.Provider
-         value={{
-            muted,
-            setMuted,
-            music,
-            setMusic,
-            volume,
-            setVolume,
-            musicVolume,
-            setMusicVolume,
-            play,
-         }}
-      >
-         {children}
-      </Context.Provider>
+   }, []);
+   const value = useMemo(
+      () => ({
+         muted,
+         setMuted,
+         music,
+         setMusic,
+         volume,
+         setVolume,
+         musicVolume,
+         setMusicVolume,
+         play,
+      }),
+      [
+         muted,
+         setMuted,
+         music,
+         setMusic,
+         volume,
+         setVolume,
+         musicVolume,
+         setMusicVolume,
+         play,
+      ]
    );
+   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useSound() {
    const value = useContext(Context);

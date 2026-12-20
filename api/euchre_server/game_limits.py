@@ -77,6 +77,7 @@ def register_limits(app):
 def open_games(key):
     import json
     from .models import EuchreSavedGame, EuchreTable
+    from .storage_cleanup import table_status_expr
 
     count = 0
     if key.startswith("account:"):
@@ -84,7 +85,7 @@ def open_games(key):
             EuchreSavedGame.user_id == int(key.split(":")[1]),
             EuchreSavedGame.game["phase"].as_string() != "game_over",
         ).count()
-    for row in EuchreTable.query:
+    for row in EuchreTable.query.filter(table_status_expr() == "playing"):
         table = json.loads(row.snapshot)
         if (
             table.get("status") != "playing"

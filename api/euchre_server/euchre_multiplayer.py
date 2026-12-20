@@ -27,6 +27,7 @@ from euchre_server.extensions import db
 from euchre_server.models import EuchreTable, EuchreGameResult
 from euchre_server.euchre_engine import new_game, apply_action, bot_action
 from euchre_server.achievements import multiplayer_evidence
+from euchre_server.time_utils import utcnow
 
 NS = "/euchre"
 TTL_SECONDS = 20 * 60
@@ -59,7 +60,7 @@ def save(table):
         row = EuchreTable(code=table["code"])
         db.session.add(row)
     row.snapshot = json.dumps(table)
-    row.updated_at = datetime.utcnow()
+    row.updated_at = utcnow()
     db.session.commit()
 
 
@@ -1121,6 +1122,6 @@ def register_euchre_socket(socketio, app):
                 if snapshot.get("status") != "closed" and (not snapshot.get("game") or snapshot["game"]["phase"] == "game_over"):
                     snapshot["status"] = "closed"
                     snapshot.setdefault("_closed_at", time.time())
-                    row.updated_at = datetime.utcnow()
+                    row.updated_at = utcnow()
                     row.snapshot = json.dumps(snapshot)
             db.session.commit()

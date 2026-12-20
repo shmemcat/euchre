@@ -3,6 +3,7 @@ import {
    useCallback,
    useContext,
    useEffect,
+   useMemo,
    useRef,
    useState,
    type ReactNode,
@@ -278,13 +279,11 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
          setConnected(false);
       };
    }, [key, command, loading]);
-   return (
-      <Context.Provider
-         value={{ lobby, game, connected, error, command, resumeCode }}
-      >
-         {children}
-      </Context.Provider>
+   const value = useMemo(
+      () => ({ lobby, game, connected, error, command, resumeCode }),
+      [lobby, game, connected, error, command, resumeCode]
    );
+   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 
 export function useMultiplayer() {

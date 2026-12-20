@@ -1,4 +1,11 @@
-import { createContext, useContext, useState, type ReactNode } from "react";
+import {
+   createContext,
+   useCallback,
+   useContext,
+   useMemo,
+   useState,
+   type ReactNode,
+} from "react";
 import { readStorage, writeStorage } from "@/lib/storage";
 import type { HardLevel } from "@/game/ai";
 export type Preferences = {
@@ -31,16 +38,18 @@ const Context = createContext<{
 export function PreferencesProvider({ children }: { children: ReactNode }) {
    const [preferences, setPreferences] = useState(loadPreferences);
    const [saved, setSaved] = useState(true);
-   const update = (value: Partial<Preferences>) => {
-      const next = { ...preferences, ...value };
-      setPreferences(next);
-      setSaved(writeStorage("euchre.preferences.v1", next));
-   };
-   return (
-      <Context.Provider value={{ preferences, update, saved }}>
-         {children}
-      </Context.Provider>
+   const update = useCallback((value: Partial<Preferences>) => {
+      setPreferences((current) => {
+         const next = { ...current, ...value };
+         setSaved(writeStorage("euchre.preferences.v1", next));
+         return next;
+      });
+   }, []);
+   const value = useMemo(
+      () => ({ preferences, update, saved }),
+      [preferences, update, saved]
    );
+   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function usePreferences() {
    const value = useContext(Context);

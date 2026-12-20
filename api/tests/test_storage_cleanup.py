@@ -4,6 +4,7 @@ import copy
 import json
 import time
 from datetime import datetime
+from euchre_server.time_utils import utcfromtimestamp
 
 import pytest
 
@@ -30,11 +31,11 @@ def finished_save(accounts, when):
     game.update(
         phase="game_over",
         conceded=True,
-        finishedAt=datetime.utcfromtimestamp(when).isoformat() + "Z",
+        finishedAt=utcfromtimestamp(when).isoformat() + "Z",
     )
     assert save(accounts, game).status_code == 200
     row = db.session.get(EuchreSavedGame, game["id"])
-    row.updated_at = datetime.utcfromtimestamp(when)
+    row.updated_at = utcfromtimestamp(when)
     db.session.commit()
     return game
 
@@ -100,7 +101,7 @@ def test_unfinished_recent_and_pending_result_saves_are_preserved(
     active = new_game()
     assert save(accounts, active).status_code == 200
     db.session.get(EuchreSavedGame, active["id"]).updated_at = (
-        datetime.utcfromtimestamp(now - 100 * RETENTION_SECONDS)
+        utcfromtimestamp(now - 100 * RETENTION_SECONDS)
     )
     db.session.commit()
     result = cleanup_closed_games(now)
@@ -118,7 +119,7 @@ def test_closed_table_prunes_and_recovers_missing_final_result_without_reusing_c
     game.update(
         phase="game_over",
         scores=[10, 6],
-        finishedAt=datetime.utcfromtimestamp(now - RETENTION_SECONDS).isoformat() + "Z",
+        finishedAt=utcfromtimestamp(now - RETENTION_SECONDS).isoformat() + "Z",
     )
     table = dict(
         code="ABC234",
@@ -136,7 +137,7 @@ def test_closed_table_prunes_and_recovers_missing_final_result_without_reusing_c
         EuchreTable(
             code=table["code"],
             snapshot=json.dumps(table),
-            updated_at=datetime.utcfromtimestamp(now - RETENTION_SECONDS),
+            updated_at=utcfromtimestamp(now - RETENTION_SECONDS),
         )
     )
     db.session.commit()

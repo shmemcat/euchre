@@ -493,73 +493,90 @@ export function GameProvider({ children }: { children: ReactNode }) {
       },
       [playerGame, user?.id]
    );
-   const concedeGame = () => {
+   const concedeGame = useCallback(() => {
       if (playerGame && playerGame.phase !== "game_over")
          finish(concede(playerGame));
-   };
-   const resumeSaved = async (id: string) => {
-      if (client && user) {
-         if (!cloud.current)
-            throw new Error(
-               "Your saved games are still loading. Please try again."
-            );
-         await cloud.current.open(id);
-         return;
-      }
-      const next =
-         readStorage<Record<string, Game>>("euchre.guest-games.v1", {})[id] ??
-         loadGame();
-      if (!next || next.id !== id || !isGame(next))
-         throw new Error("This saved game is unavailable.");
-      owner.current = { gameId: id, userId: null };
-      setGame(next);
-   };
-   const concedeSaved = async (id: string) => {
-      if (client && user) {
-         if (!cloud.current)
-            throw new Error(
-               "Your saved games are still loading. Please try again."
-            );
-         await cloud.current.concede(id);
-         return;
-      }
-      const games = readStorage<Record<string, Game>>(
-         "euchre.guest-games.v1",
-         {}
-      );
-      delete games[id];
-      if (!writeStorage("euchre.guest-games.v1", games))
-         throw new Error("Your browser couldn’t remove this save.");
-      const legacy = loadGame();
-      if (legacy?.id === id) {
-         removeStorage(GAME_KEY);
-         const legacyOwner = readStorage<{
-            gameId: string;
-            userId: string | null;
-         } | null>("euchre.game-owner.v1", null);
-         if (legacyOwner?.gameId === id && legacyOwner.userId === null)
-            removeStorage("euchre.game-owner.v1");
-      }
-      if (game?.id === id) setGame(concede(game));
-      window.dispatchEvent(new Event("euchre:saved-games"));
-   };
-   return (
-      <Context.Provider
-         value={{
-            game: playerGame,
-            start,
-            act,
-            concedeGame,
-            saved: saved && resultSaved,
-            error,
-            loading: !!authLoading || loading,
-            resumeSaved,
-            concedeSaved,
-         }}
-      >
-         {children}
-      </Context.Provider>
+   }, [playerGame, user?.id]);
+   const resumeSaved = useCallback(
+      async (id: string) => {
+         if (client && user) {
+            if (!cloud.current)
+               throw new Error(
+                  "Your saved games are still loading. Please try again."
+               );
+            await cloud.current.open(id);
+            return;
+         }
+         const next =
+            readStorage<Record<string, Game>>("euchre.guest-games.v1", {})[
+               id
+            ] ?? loadGame();
+         if (!next || next.id !== id || !isGame(next))
+            throw new Error("This saved game is unavailable.");
+         owner.current = { gameId: id, userId: null };
+         setGame(next);
+      },
+      [user?.id]
    );
+   const concedeSaved = useCallback(
+      async (id: string) => {
+         if (client && user) {
+            if (!cloud.current)
+               throw new Error(
+                  "Your saved games are still loading. Please try again."
+               );
+            await cloud.current.concede(id);
+            return;
+         }
+         const games = readStorage<Record<string, Game>>(
+            "euchre.guest-games.v1",
+            {}
+         );
+         delete games[id];
+         if (!writeStorage("euchre.guest-games.v1", games))
+            throw new Error("Your browser couldn’t remove this save.");
+         const legacy = loadGame();
+         if (legacy?.id === id) {
+            removeStorage(GAME_KEY);
+            const legacyOwner = readStorage<{
+               gameId: string;
+               userId: string | null;
+            } | null>("euchre.game-owner.v1", null);
+            if (legacyOwner?.gameId === id && legacyOwner.userId === null)
+               removeStorage("euchre.game-owner.v1");
+         }
+         if (game?.id === id) setGame(concede(game));
+         window.dispatchEvent(new Event("euchre:saved-games"));
+      },
+      [user?.id, game]
+   );
+   const value = useMemo(
+      () => ({
+         game: playerGame,
+         start,
+         act,
+         concedeGame,
+         saved: saved && resultSaved,
+         error,
+         loading: !!authLoading || loading,
+         resumeSaved,
+         concedeSaved,
+      }),
+      [
+         playerGame,
+         start,
+         act,
+         concedeGame,
+         saved,
+         resultSaved,
+         error,
+         authLoading,
+         loading,
+         resumeSaved,
+         concedeSaved,
+      ]
+   );
+   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 export function useGame() {
    const value = useContext(Context);

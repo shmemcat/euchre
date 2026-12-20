@@ -10,7 +10,13 @@ vi.mock("howler", () => ({
    Howl: class {
       level = 1;
       active = false;
+      loadState: "unloaded" | "loaded" = "loaded";
       unlock?: () => void;
+      load = vi.fn(() => {
+         this.loadState = "loaded";
+         return this;
+      });
+      state = () => this.loadState;
       play = vi.fn(() => {
          this.active = true;
          return 1;
@@ -24,12 +30,14 @@ vi.mock("howler", () => ({
       playing = () => this.active;
       unload = vi.fn(() => {
          this.active = false;
+         this.loadState = "unloaded";
       });
       once = vi.fn((_event: string, callback: () => void) => {
          this.unlock = callback;
       });
       constructor(public options: HowlOptions) {
          this.level = options.volume ?? 1;
+         this.loadState = options.preload === false ? "unloaded" : "loaded";
          tracks.push(this);
       }
    },
@@ -39,6 +47,9 @@ let tracks: {
    options: HowlOptions;
    level: number;
    active: boolean;
+   loadState: "unloaded" | "loaded";
+   load: ReturnType<typeof vi.fn>;
+   state: () => "unloaded" | "loaded";
    play: ReturnType<typeof vi.fn>;
    pause: ReturnType<typeof vi.fn>;
    unload: ReturnType<typeof vi.fn>;
@@ -218,7 +229,7 @@ describe("Shuffled music playlist", () => {
       expect(tracks[0].options).toMatchObject({
          src: [musicSources[1]],
          loop: false,
-         preload: true,
+         preload: false,
       });
       expect(tracks[0].play).not.toHaveBeenCalled();
       unmount();
@@ -357,5 +368,31 @@ describe("Shuffled music playlist", () => {
       act(() => result.current.setMusic(false));
       act(() => music.unlock?.());
       expect(music.play).toHaveBeenCalledTimes(1);
+   });
+
+   it("reuses cached SFX audio elements across repeated plays", () => {
+      const { result } = renderSound();
+      act(() => result.current.play("deal"));
+      act(() => result.current.play("deal"));
+      expect(players).toHaveLength(1);
+      expect(players[0].src).toBe("/sounds/card-fan-1.mp3");
+      expect(players[0].play).toHaveBeenCalledTimes(2);
+   });
+
+   it("keeps unloaded music idle when off and calls load before play when enabled", () => {
+      const { result } = renderSound();
+      const music = tracks[0];
+      expect(music.options.preload).toBe(false);
+      expect(music.state()).toBe("unloaded");
+      expect(music.load).not.toHaveBeenCalled();
+      expect(music.play).not.toHaveBeenCalled();
+
+      act(() => result.current.setMusic(true));
+      expect(music.load).toHaveBeenCalledOnce();
+      expect(music.play).toHaveBeenCalledOnce();
+      expect(music.load.mock.invocationCallOrder[0]).toBeLessThan(
+         music.play.mock.invocationCallOrder[0]
+      );
+      expect(music.state()).toBe("loaded");
    });
 });

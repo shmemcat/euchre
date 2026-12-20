@@ -9,9 +9,10 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from .account_access import session_user
 from .account_http import body
-from .extensions import db
+from .extensions import db, limiter
 from .models import EuchreSavedGame
-from .storage_cleanup import digest, is_pruned, visible_game
+from .storage_cleanup import digest, is_pruned, table_status_expr, visible_game
+from .time_utils import utcnow
 
 CARDS = {rank + suit for rank in ("9", "10", "J", "Q", "K", "A") for suit in "cdsh"}
 PHASES = {"bidding1", "bidding2", "discard", "playing", "trick_complete", "round_complete", "game_over"}
@@ -89,6 +90,7 @@ def valid_game(game):
 
 def register_saved_games(blueprint):
     @blueprint.get("/saved-game")
+    @limiter.limit("120 per minute")
     def saved_game():
         user = session_user()
         if not user:
@@ -106,6 +108,7 @@ def register_saved_games(blueprint):
         return jsonify(game=visible_game(row.game) if row else None, revision=row.revision if row else 0)
 
     @blueprint.get("/saved-games")
+    @limiter.limit("120 per minute")
     def saved_game_list():
         from .models import EuchreTable
         from .euchre_multiplayer import members, public, game_view, seat_for
@@ -121,7 +124,11 @@ def register_saved_games(blueprint):
                 EuchreSavedGame.game["phase"].as_string() != "game_over").order_by(EuchreSavedGame.updated_at.desc()).all():
             game = row.game
             games.append(dict(id=game["id"], mode="bot", difficulty=game["difficulty"], hand=game["handNumber"], scores=game["scores"]))
-        for row in EuchreTable.query.order_by(EuchreTable.updated_at.desc()).all():
+        for row in (
+            EuchreTable.query.filter(table_status_expr() == "playing")
+            .order_by(EuchreTable.updated_at.desc())
+            .all()
+        ):
             table = json.loads(row.snapshot)
             if table.get("status") != "playing" or not table.get("game") or table["game"]["phase"] == "game_over":
                 continue
@@ -136,6 +143,7 @@ def register_saved_games(blueprint):
         return jsonify(games=games)
 
     @blueprint.put("/saved-game")
+    @limiter.limit("240 per minute")
     def save_game():
         user = session_user()
         if not user:
@@ -169,7 +177,7 @@ def register_saved_games(blueprint):
                 check_creation(key, open_games(key))
             row = EuchreSavedGame(game_id=game["id"], user_id=user.id)
             db.session.add(row)
-        row.game, row.revision, row.updated_at = game, revision + 1, datetime.utcnow()
+        row.game, row.revision, row.updated_at = game, revision + 1, utcnow()
         try:
             db.session.commit()
         except StaleDataError:
@@ -184,6 +192,7 @@ def register_saved_games(blueprint):
         return jsonify(game=row.game, revision=row.revision)
 
     @blueprint.post("/saved-lobbies")
+    @limiter.limit("120 per minute")
     def saved_guest_lobbies():
         from .models import EuchreTable
         from .euchre_multiplayer import member_for, public, game_view, seat_for

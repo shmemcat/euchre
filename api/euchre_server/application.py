@@ -116,7 +116,12 @@ def create_app(config=None, *, accounts=None):
         if not request.path.startswith("/_internal/"):
             return protect_cookie_requests()
 
-    socketio = SocketIO(app, cors_allowed_origins=origins, async_mode="eventlet")
+    socketio = SocketIO(
+        app,
+        cors_allowed_origins=origins,
+        async_mode="eventlet",
+        max_http_buffer_size=32 * 1024,
+    )
     install_socket_dispatch(socketio)
     register_euchre_socket(socketio, app)
     from euchre_server.storage_cleanup import register_maintenance

@@ -1,5 +1,5 @@
-from datetime import datetime
 from euchre_server.extensions import db
+from euchre_server.time_utils import utcnow
 
 
 class EuchreGameResult(db.Model):
@@ -19,7 +19,7 @@ class EuchreGameResult(db.Model):
     score = db.Column(db.Integer, nullable=False)
     opponent_score = db.Column(db.Integer, nullable=False)
     completed_at = db.Column(db.DateTime, nullable=False)
-    recorded_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    recorded_at = db.Column(db.DateTime, nullable=False, default=utcnow)
     marches = db.Column(db.Integer, nullable=False, default=0, server_default="0")
     loners = db.Column(db.Integer, nullable=False, default=0, server_default="0")
     euchres = db.Column(db.Integer, nullable=False, default=0, server_default="0")
@@ -40,7 +40,7 @@ class EuchreTable(db.Model):
 
     code = db.Column(db.String(6), primary_key=True)
     snapshot = db.Column(db.Text, nullable=False)
-    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=utcnow)
 
 
 class EuchreAchievementState(db.Model):
@@ -57,6 +57,6 @@ class EuchreSavedGame(db.Model):
     user_id = db.Column(db.Integer, nullable=False, index=True)
     game = db.Column(db.JSON, nullable=False)
     revision = db.Column(db.Integer, nullable=False)
-    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=utcnow)
 
     __mapper_args__ = {"version_id_col": revision, "version_id_generator": False}

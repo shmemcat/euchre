@@ -1429,9 +1429,11 @@ def test_account_deletion_closes_empty_tables_and_enables_compaction(
     assert EuchreGameResult.query.count() == 0
 
     # Once retention passes, storage cleanup compacts the closed table.
+    from euchre_server.time_utils import utcfromtimestamp
+
     row = db.session.get(EuchreTable, code)
     future = updated["_closed_at"] + RETENTION_SECONDS + 1
-    row.updated_at = datetime.utcfromtimestamp(updated["_closed_at"])
+    row.updated_at = utcfromtimestamp(updated["_closed_at"])
     db.session.commit()
     assert cleanup_closed_games(future)["tables_compacted"] == 1
     assert json.loads(db.session.get(EuchreTable, code).snapshot)["_storage_pruned"] is True

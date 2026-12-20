@@ -171,3 +171,34 @@ def test_valid_game_rejects_malformed_result_trump_and_missing_active_trump(bad_
     missing_trump = new_game(rng=random.Random(10))
     missing_trump.update(phase="playing", trump=None, maker=0)
     assert not valid_game(missing_trump)
+
+
+def test_saved_games_and_open_games_skip_closed_tables_in_sql(app, accounts, existing_user):
+    import json
+    from euchre_server.game_limits import open_games
+    from euchre_server.models import EuchreTable
+
+    sign_in(accounts)
+    with app.app_context():
+        db.session.add(
+            EuchreTable(
+                code="CLSD01",
+                snapshot=json.dumps({"code": "CLSD01", "status": "closed", "_storage_pruned": True}),
+            )
+        )
+        db.session.commit()
+    loaded = []
+    real_loads = json.loads
+
+    def spy_loads(text, *args, **kwargs):
+        loaded.append(text)
+        return real_loads(text, *args, **kwargs)
+
+    from unittest.mock import patch
+
+    with patch("json.loads", side_effect=spy_loads):
+        response = accounts.get("/account/euchre/saved-games", headers={"X-Euchre-User": "42"})
+        with app.app_context():
+            assert open_games("account:42") == 0
+    assert response.json == {"games": []}
+    assert loaded == []

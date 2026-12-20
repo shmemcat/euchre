@@ -4,6 +4,7 @@ import {
    useContext,
    useEffect,
    useId,
+   useMemo,
    useRef,
    useState,
    type ReactNode,
@@ -109,75 +110,89 @@ function AccountTurnSound({
    }, [enabled, player]);
    useEffect(() => () => player.stop(), [player]);
 
-   const update = async (patch: TurnSoundUpdate) => {
-      if (!available || pending.current?.accountId === accountId) return;
-      const request = { accountId };
-      pending.current = request;
-      const next = { ...options, ...patch };
-      player.stop();
-      setPreviewError("");
-      setOperation({ accountId, value: next, saving: true, error: "" });
-      try {
-         await save(patch);
-         if (
-            currentAccount.current === accountId &&
-            pending.current === request
-         )
-            setOperation({ accountId, value: next, saving: false, error: "" });
-      } catch (error) {
-         if (
-            currentAccount.current === accountId &&
-            pending.current === request
-         )
-            setOperation({
-               accountId,
-               value: options,
-               saving: false,
-               error:
-                  error instanceof Error
-                     ? error.message
-                     : "Unable to save your option.",
-            });
-      } finally {
-         if (pending.current === request) pending.current = null;
-      }
-   };
-   const preview = (volume: number) => {
-      if (!enabled) return;
-      setPreviewError("");
-      player.play(
-         options.sound,
-         volume,
-         undefined,
-         () => {
+   const update = useCallback(
+      async (patch: TurnSoundUpdate) => {
+         if (!available || pending.current?.accountId === accountId) return;
+         const request = { accountId };
+         pending.current = request;
+         const next = { ...options, ...patch };
+         player.stop();
+         setPreviewError("");
+         setOperation({ accountId, value: next, saving: true, error: "" });
+         try {
+            await save(patch);
+            if (
+               currentAccount.current === accountId &&
+               pending.current === request
+            )
+               setOperation({
+                  accountId,
+                  value: next,
+                  saving: false,
+                  error: "",
+               });
+         } catch (error) {
+            if (
+               currentAccount.current === accountId &&
+               pending.current === request
+            )
+               setOperation({
+                  accountId,
+                  value: options,
+                  saving: false,
+                  error:
+                     error instanceof Error
+                        ? error.message
+                        : "Unable to save your option.",
+               });
+         } finally {
+            if (pending.current === request) pending.current = null;
+         }
+      },
+      [available, accountId, options, player, save]
+   );
+   const preview = useCallback(
+      (volume: number) => {
+         if (!enabled) return;
+         setPreviewError("");
+         player.play(options.sound, volume, undefined, () => {
             if (currentAccount.current === accountId)
                setPreviewError(
                   "Unable to preview this sound. Please try again."
                );
-         }
-      );
-   };
+         });
+      },
+      [enabled, options.sound, player, accountId]
+   );
    const playIndicator = useCallback(() => {
       if (enabled && options.volume > 0)
          player.play(options.sound, options.volume);
    }, [enabled, options.sound, options.volume, player]);
-   return (
-      <Context.Provider
-         value={{
-            ...options,
-            enabled,
-            available,
-            saving,
-            error,
-            update,
-            preview,
-            playIndicator,
-            setPlaybackVolume: player.setVolume,
-         }}
-      >
-         {children}
-      </Context.Provider>
+   const contextValue = useMemo(
+      () => ({
+         ...options,
+         enabled,
+         available,
+         saving,
+         error,
+         update,
+         preview,
+         playIndicator,
+         setPlaybackVolume: player.setVolume,
+      }),
+      [
+         options,
+         enabled,
+         available,
+         saving,
+         error,
+         update,
+         preview,
+         playIndicator,
+         player.setVolume,
+      ]
    );
+   return <Context.Provider value={contextValue}>{children}</Context.Provider>;
 }
 
 export function TurnSoundOption() {

@@ -14,6 +14,7 @@ from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, selec
 from sqlalchemy.exc import SQLAlchemyError
 from euchre_server.extensions import db
 from euchre_server.account_contracts import AccountsUnavailable
+from euchre_server.time_utils import utcnow
 
 metadata = MetaData()
 receipts = {
@@ -114,7 +115,7 @@ def _receipt(game, user_id, request_id):
             receipts[game]
             .insert()
             .values(
-                user_id=user_id, request_id=request_id, deleted_at=datetime.utcnow()
+                user_id=user_id, request_id=request_id, deleted_at=utcnow()
             )
         )
 
@@ -214,7 +215,7 @@ def _cleanup_euchre(user_id, *, defer_effects=False):
         )
         if code in rows:
             rows[code].snapshot = json.dumps(snapshot)
-            rows[code].updated_at = datetime.utcnow()
+            rows[code].updated_at = utcnow()
         cleaned_tables.append((code, snapshot, tokens))
     EuchreGameResult.query.filter_by(user_id=user_id).delete(synchronize_session=False)
     EuchreSavedGame.query.filter_by(user_id=user_id).delete(synchronize_session=False)
