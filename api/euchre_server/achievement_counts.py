@@ -60,10 +60,10 @@ def achievement_count(rows, extras=()):
     counts = Counter()
     streak = 0
     for row in sorted(rows, key=lambda r: (r.completed_at, r.game_id)):
-        for key in ("loners", "marches", "euchres"):
-            counts[key] += getattr(row, key)
         if row.conceded:
             continue
+        for key in ("loners", "marches", "euchres"):
+            counts[key] += getattr(row, key)
         counts["games"] += 1
         counts["wins"] += int(row.won)
         streak = streak + 1 if row.won else 0

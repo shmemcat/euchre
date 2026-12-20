@@ -345,17 +345,29 @@ def record_results(table):
                 conceded=p["conceded"],
                 score=g["scores"][side],
                 opponent_score=g["scores"][1 - side],
-                marches=sum(
-                    r["maker"] % 2 == side and not r["alone"] and r["tricks"][side] == 5
-                    for r in g["results"]
+                marches=(
+                    0
+                    if p["conceded"]
+                    else sum(
+                        r["maker"] % 2 == side and not r["alone"] and r["tricks"][side] == 5
+                        for r in g["results"]
+                    )
                 ),
-                loners=sum(
-                    r["maker"] == p["seat"] and r["alone"] and r["tricks"][side] == 5
-                    for r in g["results"]
+                loners=(
+                    0
+                    if p["conceded"]
+                    else sum(
+                        r["maker"] == p["seat"] and r["alone"] and r["tricks"][side] == 5
+                        for r in g["results"]
+                    )
                 ),
-                euchres=sum(
-                    r["maker"] % 2 != side and r["tricks"][1 - side] < 3
-                    for r in g["results"]
+                euchres=(
+                    0
+                    if p["conceded"]
+                    else sum(
+                        r["maker"] % 2 != side and r["tricks"][1 - side] < 3
+                        for r in g["results"]
+                    )
                 ),
                 completed_at=datetime.fromisoformat(g["finishedAt"]).replace(
                     tzinfo=None
@@ -684,7 +696,12 @@ def register_euchre_socket(socketio, app):
                 client["events"].append(now)
                 kind = data.get("type")
                 if kind == "unwatch":
-                    code = data.get("code", client.get("code"))
+                    raw_code = data.get("code", client.get("code"))
+                    code = (
+                        raw_code.strip().upper()
+                        if isinstance(raw_code, str)
+                        else raw_code
+                    )
                     if client.get("code") == code:
                         token = client.get("token")
                         client.update(code=None, token=None)
@@ -919,6 +936,13 @@ def register_euchre_socket(socketio, app):
                         token=token,
                         userId=client["userId"],
                         guestKey=client["principal"] if not client["userId"] else None,
+                        utcOffsetMinutes=(
+                            offset
+                            if offset is not None
+                            else old.get("utcOffsetMinutes")
+                            if old
+                            else None
+                        ),
                         joined=(
                             old["joined"]
                             if old and index is not None and index % 2 == target % 2
@@ -1034,7 +1058,10 @@ def register_euchre_socket(socketio, app):
                     # Keep the same seats, invitations and team names across games.
                     table.update(status="waiting", game=None, participants=[])
                     for i, s in enumerate(table["seats"]):
-                        if s and s.get("token") and not connected(s["token"]):
+                        if s and (
+                            s.get("bot")
+                            or (s.get("token") and not connected(s["token"]))
+                        ):
                             table["seats"][i] = None
                     captains(table)
                     migrate_host(table)

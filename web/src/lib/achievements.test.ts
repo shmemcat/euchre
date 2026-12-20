@@ -394,6 +394,21 @@ describe("Game and card evidence", () => {
    it("ignores unfinished and conceded games, and handles legacy rounds", () => {
       expect(evidence([round()], { phase: "playing" }).unlocks).toEqual([]);
       expect(evidence([round()], { conceded: true }).calledSuits).toEqual([]);
+      const concededStats = computeAchievements([
+         result("conceded-1", {
+            conceded: true,
+            won: false,
+            loners: 2,
+            marches: 3,
+            euchres: 4,
+         }),
+      ]);
+      for (const id of ["lone_star", "clean_sweep", "turn_tables"]) {
+         const badge = concededStats.find((a) => a.id === id);
+         expect(badge).toBeDefined();
+         expect(badge?.earned).toBe(false);
+         expect(badge?.progress).toMatch(/^0 \/ /);
+      }
       const old = round();
       delete old.completedTricks;
       delete old.upCard;

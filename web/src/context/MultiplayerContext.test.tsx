@@ -218,3 +218,46 @@ it("restores a sleeping phone using the same private membership and stops on unm
    act(() => window.dispatchEvent(new Event("online")));
    expect(client.connect).toHaveBeenCalledTimes(2);
 });
+
+it("reconnects using the URL route code from :games and prunes closed tables", async () => {
+   window.history.replaceState(null, "", "/game/multi-play/second");
+   localStorage.setItem(
+      "euchre.multiplayer.v1:guest",
+      JSON.stringify({ code: "FIRST", token: "first-token" })
+   );
+   localStorage.setItem(
+      "euchre.multiplayer.v1:guest:games",
+      JSON.stringify({
+         FIRST: { code: "FIRST", token: "first-token" },
+         SECOND: { code: "SECOND", token: "second-token" },
+      })
+   );
+   render(
+      <MultiplayerProvider>
+         <Probe />
+      </MultiplayerProvider>
+   );
+   act(() => clients[0].ready());
+   await waitFor(() =>
+      expect(clients[0].emit).toHaveBeenLastCalledWith(
+         "command",
+         expect.objectContaining({
+            type: "watch",
+            code: "SECOND",
+            token: "second-token",
+         }),
+         expect.any(Function)
+      )
+   );
+   act(() =>
+      clients[0].handlers.state({
+         lobby: { code: "SECOND", status: "closed" },
+         game: null,
+      })
+   );
+   const remaining = JSON.parse(
+      localStorage.getItem("euchre.multiplayer.v1:guest:games") || "{}"
+   );
+   expect(remaining).not.toHaveProperty("SECOND");
+   expect(remaining).toHaveProperty("FIRST");
+});

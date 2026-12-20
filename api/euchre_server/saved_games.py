@@ -54,6 +54,10 @@ def valid_game(game):
                 or not pair(game["scores"]) or not pair(game["tricks"])
                 or sum(game["tricks"]) != len(game["completedTricks"])
                 or game["trump"] not in (None, "c", "d", "s", "h")
+                or (
+                    game["phase"] in {"discard", "playing", "trick_complete"}
+                    and (game["trump"] not in {"c", "d", "s", "h"} or not seat(game["maker"]))
+                )
                 or not (game["maker"] is None or seat(game["maker"]))
                 or not (game["sittingOut"] is None or seat(game["sittingOut"]))
                 or type(game["alone"]) is not bool or type(game["conceded"]) is not bool
@@ -62,11 +66,16 @@ def valid_game(game):
                 or not (game["finishedAt"] is None or isinstance(game["finishedAt"], str))):
             return False
         for result in game["results"]:
-            if (not seat(result["maker"]) or result["trump"] not in "cdsh"
+            if (not isinstance(result, dict)
+                    or not seat(result["maker"])
+                    or result["trump"] not in {"c", "d", "s", "h"}
                     or type(result["alone"]) is not bool or not integer(result["hand"], 1)
                     or not all(pair(result[key]) for key in ("tricks", "points", "scores"))):
                 return False
-            if "completedTricks" in result and (len(result["completedTricks"]) != 5
+            if "upCard" in result and (not isinstance(result["upCard"], str) or result["upCard"] not in CARDS):
+                return False
+            if "completedTricks" in result and (not isinstance(result["completedTricks"], list)
+                    or len(result["completedTricks"]) != 5
                     or not all(trick(t, result["alone"]) for t in result["completedTricks"])):
                 return False
         played = [p["card"] for t in game["completedTricks"] for p in t["plays"]]

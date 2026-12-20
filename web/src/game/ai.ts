@@ -109,21 +109,54 @@ export function discardChoice(hand: Card[], trump: Suit): Card {
    })[0];
 }
 
-// A cooperative policy: avoid spending a winner when the partner already has the trick.
+// A cooperative policy: avoid spending a winner when the partner's card is secure.
 export function heuristicPlay(
    hand: Card[],
    trick: Play[],
    trump: Suit,
    seat: Seat,
    maker: Seat,
-   sittingOut: Seat | null
+   sittingOut: Seat | null,
+   voids?: Set<Suit>[]
 ): Card {
    const legal = legalCards(hand, trick, trump);
    const cheapest = (cards: Card[]) =>
       [...cards].sort((a, b) => strength(a, trump) - strength(b, trump))[0];
+   const highest = (cards: Card[]) =>
+      [...cards].sort((a, b) => strength(b, trump) - strength(a, trump))[0];
    if (trick.length) {
-      if (team(trickWinner(trick, trump)) === team(seat))
+      const winnerSeat = trickWinner(trick, trump);
+      if (team(winnerSeat) === team(seat)) {
+         const trickSize = sittingOut !== null ? 3 : 4;
+         if (trick.length === trickSize - 1) return cheapest(legal);
+         const winningCard = trick.find((p) => p.seat === winnerSeat)!.card;
+         const partnerStrong =
+            effectiveSuit(winningCard, trump) === trump
+               ? strength(winningCard, trump) >= 26
+               : rankOf(winningCard) === "A";
+         if (partnerStrong) return cheapest(legal);
+         const winners = legal.filter(
+            (card) => trickWinner([...trick, { seat, card }], trump) === seat
+         );
+         if (!winners.length) return cheapest(legal);
+         const led = effectiveSuit(trick[0].card, trump);
+         const inSuitWinners = winners.filter(
+            (c) => effectiveSuit(c, trump) === led
+         );
+         if (inSuitWinners.length) return highest(inSuitWinners);
+         if (
+            effectiveSuit(winningCard, trump) !== trump &&
+            rankOf(winningCard) !== "K"
+         ) {
+            const cheapTrumps = winners.filter(
+               (c) =>
+                  effectiveSuit(c, trump) === trump &&
+                  strength(c, trump) < 29
+            );
+            if (cheapTrumps.length) return cheapest(cheapTrumps);
+         }
          return cheapest(legal);
+      }
       const winners = legal.filter(
          (card) => trickWinner([...trick, { seat, card }], trump) === seat
       );
@@ -133,15 +166,30 @@ export function heuristicPlay(
       (c) => effectiveSuit(c, trump) !== trump && rankOf(c) === "A"
    );
    const trumps = legal.filter((c) => effectiveSuit(c, trump) === trump);
-   if (team(seat) === team(maker) && trumps.length >= 2)
-      return [...trumps].sort(
-         (a, b) => strength(b, trump) - strength(a, trump)
-      )[0];
+   const opponentsVoidTrump =
+      !!voids &&
+      ([0, 1, 2, 3] as Seat[])
+         .filter((s) => team(s) !== team(seat) && s !== sittingOut)
+         .every((s) => voids[s].has(trump));
+   if (team(seat) === team(maker) && trumps.length >= 2 && !opponentsVoidTrump) {
+      const topTrump = highest(trumps);
+      const topStrength = strength(topTrump, trump);
+      if (topStrength >= 26 || (trumps.length >= 3 && topStrength >= 25))
+         return topTrump;
+   }
    if (aces.length) return aces[0];
    // With a lone partner, a defender can save trump and lead a plain suit.
    const plain = legal.filter((c) => effectiveSuit(c, trump) !== trump);
    if (sittingOut !== null && plain.length) return cheapest(plain);
    return cheapest(legal);
+}
+
+function opponentUpcardPenalty(upCard: Card): number {
+   const rank = rankOf(upCard);
+   if (rank === "J") return 0.8;
+   if (rank === "A") return 0.55;
+   if (rank === "K" || rank === "Q") return 0.35;
+   return 0.2;
 }
 
 export function mediumAction(
@@ -157,12 +205,13 @@ export function mediumAction(
             o.trump!,
             o.seat,
             o.maker!,
-            o.sittingOut
+            o.sittingOut,
+            inferredVoids(o)
          ),
       };
    if (o.phase === "discard")
       return { type: "discard", card: discardChoice(o.hand, o.trump!) };
-   let best: { suit: Suit; value: number } | null = null;
+   let best: { suit: Suit; value: number; rawValue: number } | null = null;
    const suits =
       o.phase === "bidding1"
          ? [suitOf(o.upCard)]
@@ -174,14 +223,20 @@ export function mediumAction(
          const discard = discardChoice(hand, suit);
          hand = hand.filter((c) => c !== discard);
       }
-      let value = handValue(hand, suit);
+      const rawValue = handValue(hand, suit);
+      let value = rawValue;
       if (o.phase === "bidding1" && o.dealer === partner(o.seat)) value += 0.25;
       if (o.phase === "bidding1" && team(o.dealer) !== team(o.seat))
-         value -= 0.2;
-      if (!best || value > best.value) best = { suit, value };
+         value -= opponentUpcardPenalty(o.upCard);
+      if (!best || value > best.value) best = { suit, value, rawValue };
    }
+   const myScore = o.scores[team(o.seat)];
    if (best && best.value >= 2.65)
-      return { type: "call", suit: best.suit, alone: best.value >= 5.0 };
+      return {
+         type: "call",
+         suit: best.suit,
+         alone: myScore < 9 && best.rawValue >= 5.0,
+      };
    return { type: "pass" };
 }
 
@@ -325,7 +380,8 @@ function rollout(
                           trump,
                           teammate,
                           maker,
-                          sittingOut
+                          sittingOut,
+                          own.voids
                        )
                      : strategicPlay(
                           hand,
@@ -352,7 +408,15 @@ function rollout(
          partnerStyle === "basic" &&
          rootSeat !== undefined &&
          turn === partner(rootSeat)
-            ? heuristicPlay(hands[turn], trick, trump, turn, maker, sittingOut)
+            ? heuristicPlay(
+                 hands[turn],
+                 trick,
+                 trump,
+                 turn,
+                 maker,
+                 sittingOut,
+                 ownKnowledge.voids
+              )
             : strategicPlay(
                  hands[turn],
                  trick,

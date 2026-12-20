@@ -252,3 +252,42 @@ def test_revision_002_upgrades_existing_001_rows_without_losing_results(app):
         assert (
             key["referred_table"] == "users" and key["options"]["ondelete"] == "CASCADE"
         )
+
+
+def test_conceded_games_and_replacement_bots_do_not_credit_achievement_counters(app):
+    from euchre_server.achievement_counts import achievement_count
+    from euchre_server.euchre_multiplayer import record_results
+
+    with app.app_context():
+        add_profile(app, 42, "conceder")
+        add_profile(app, 43, "finisher")
+        participants = [
+            dict(userId=42, token="t0", seat=0, conceded=True, utcOffsetMinutes=0),
+            dict(userId=43, token="t1", seat=1, conceded=False, utcOffsetMinutes=0),
+        ]
+        game = dict(
+            id="conceded-bot-hands",
+            phase="game_over",
+            conceded=False,
+            scores=[10, 4],
+            startedAt="2026-10-31T06:30:00+00:00",
+            finishedAt="2026-10-31T07:30:00+00:00",
+            results=[
+                dict(hand=1, maker=0, alone=True, tricks=[5, 0], scores=[4, 0], trump="s"),
+                dict(hand=2, maker=0, alone=False, tricks=[5, 0], scores=[6, 0], trump="h"),
+                dict(hand=3, maker=1, alone=False, tricks=[3, 2], scores=[8, 0], trump="c"),
+                dict(hand=4, maker=0, alone=False, tricks=[5, 0], scores=[10, 0], trump="d"),
+            ],
+        )
+        record_results(dict(game=game, participants=participants, status="playing"))
+        db.session.commit()
+        conceder_row = EuchreGameResult.query.filter_by(user_id=42).one()
+        assert conceder_row.conceded is True
+        assert conceder_row.loners == 0
+        assert conceder_row.marches == 0
+        assert conceder_row.euchres == 0
+        # Even if a legacy conceded row has non-zero counters, achievement_count ignores it.
+        conceder_row.loners = 5
+        conceder_row.marches = 5
+        conceder_row.euchres = 5
+        assert achievement_count([conceder_row]) == 0

@@ -3,6 +3,8 @@ import {
    auctionAfterPass,
    chooseAction,
    evaluateSample,
+   heuristicPlay,
+   mediumAction,
    SWITCH_MARGIN,
 } from "./ai";
 import {
@@ -13,6 +15,7 @@ import {
    suitOf,
    type Card,
    type Observation,
+   type Suit,
 } from "./engine";
 import { strategicPlay, recordPlay, type PlayKnowledge } from "./play-policy";
 import { seeded } from "../../benchmarks/harness";
@@ -210,4 +213,96 @@ describe("Call versus pass", () => {
          expect(game.completedTricks).toHaveLength(5);
       }
    );
+});
+
+describe("Medium bidding and heuristic play refinements", () => {
+   it("does not let partner-dealer bonus trigger alone and never goes alone at 9", () => {
+      // Js(1.55) + Jc(1.55) + As(1.1) + Ks(0.55) + 9h(0) + 4-trump(0.8) = 5.55 raw -> alone at 0-0, not at 9-0
+      const monster: Observation = {
+         ...auction(),
+         phase: "bidding1",
+         dealer: 2,
+         seat: 0,
+         upCard: "9s",
+         hand: ["Js", "Jc", "As", "Ks", "9h"],
+         scores: [9, 0],
+      };
+      expect(mediumAction(monster)).toEqual({
+         type: "call",
+         suit: "s",
+         alone: false,
+      });
+
+      // Js(1.55) + Jc(1.55) + As(1.1) + 3-trump(0.4) + 1-void(0.25) = 4.85 raw (< 5.0),
+      // +0.25 partner bonus would falsely reach 5.10 if applied to alone.
+      const borderline: Observation = {
+         ...auction(),
+         phase: "bidding1",
+         dealer: 2,
+         seat: 0,
+         upCard: "9s",
+         hand: ["Js", "Jc", "As", "9h", "9d"],
+         scores: [0, 0],
+      };
+      expect(mediumAction(borderline)).toEqual({
+         type: "call",
+         suit: "s",
+         alone: false,
+      });
+   });
+
+   it("penalizes ordering up a strong opponent upcard more heavily than a nine", () => {
+      // Hand value in spades: As(1.1) + Ks(0.55) + 10s(0.55) + 3-trump(0.4) + void(0.25) = 2.85 (with 2 plain suits)
+      const base: Observation = {
+         ...auction(),
+         phase: "bidding1",
+         dealer: 1,
+         seat: 0,
+         hand: ["As", "Ks", "10s", "Kh", "9h"],
+         scores: [0, 0],
+      };
+      expect(mediumAction({ ...base, upCard: "9s" }).type).toBe("call");
+      expect(mediumAction({ ...base, upCard: "Js" }).type).toBe("pass");
+   });
+
+   it("covers a weak partner lead in third seat while ducking strong partner cards", () => {
+      expect(
+         heuristicPlay(
+            ["Ah", "10h"],
+            [
+               { seat: 0, card: "Qh" },
+               { seat: 1, card: "9h" },
+            ],
+            "s",
+            2,
+            0,
+            null
+         )
+      ).toBe("Ah");
+      expect(
+         heuristicPlay(
+            ["Js", "9s"],
+            [
+               { seat: 0, card: "Jc" },
+               { seat: 1, card: "As" },
+            ],
+            "s",
+            2,
+            0,
+            null
+         )
+      ).toBe("9s");
+   });
+
+   it("avoids leading weak trump or leading trump when opponents are void of trump", () => {
+      // Weak trumps (10s, 9s): cash plain Ace instead of pulling own trumps.
+      expect(
+         heuristicPlay(["10s", "9s", "Ah", "Kc"], [], "s", 0, 0, null)
+      ).toBe("Ah");
+      // Strong trumps (Js, As), but both opponents (1, 3) are known void of trump: cash Ah.
+      const voids = [new Set<Suit>(), new Set<Suit>(["s"]), new Set<Suit>(), new Set<Suit>(["s"])];
+      expect(
+         heuristicPlay(["Js", "As", "Ah", "Kc"], [], "s", 0, 0, null, voids)
+      ).toBe("Ah");
+   });
 });

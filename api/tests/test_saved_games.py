@@ -150,3 +150,24 @@ def test_finished_games_are_not_offered_for_resume(app, accounts, existing_user)
     game.update(phase="game_over", conceded=True, finishedAt="2026-11-01T00:00:00Z")
     assert save(accounts, game).status_code == 200
     assert accounts.get(PATH).json == {"game": None, "revision": 0}
+
+
+@pytest.mark.parametrize("bad_trump", ["", "cd", "dsh", "x", None])
+def test_valid_game_rejects_malformed_result_trump_and_missing_active_trump(bad_trump):
+    game = new_game(rng=random.Random(10))
+    game["results"] = [
+        dict(
+            hand=1,
+            maker=0,
+            trump=bad_trump,
+            alone=False,
+            tricks=[3, 2],
+            points=[1, 0],
+            scores=[1, 0],
+        )
+    ]
+    assert not valid_game(game)
+
+    missing_trump = new_game(rng=random.Random(10))
+    missing_trump.update(phase="playing", trump=None, maker=0)
+    assert not valid_game(missing_trump)

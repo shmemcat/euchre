@@ -282,7 +282,127 @@ def hand_value(hand, trump):
     return value
 
 
-def medium_action(g):
+def _opponent_upcard_penalty(up_card):
+    rank = up_card[:-1]
+    if rank == "J":
+        return 0.8
+    if rank == "A":
+        return 0.55
+    if rank in ("K", "Q"):
+        return 0.35
+    return 0.2
+
+
+def inferred_voids(g):
+    voids = [set() for _ in range(4)]
+    trump = g["trump"]
+    if not trump:
+        return voids
+    for trick in [t["plays"] for t in g["completedTricks"]] + [g["trick"]]:
+        if trick:
+            led = effective(trick[0]["card"], trump)
+            for p in trick[1:]:
+                if effective(p["card"], trump) != led:
+                    voids[p["seat"]].add(led)
+    return voids
+
+
+def _clone_rollout_game(g):
+    """Fast shallow clone for rollouts without copy.deepcopy overhead."""
+    return {
+        "version": g["version"],
+        "id": g["id"],
+        "difficulty": g["difficulty"],
+        "playerName": g["playerName"],
+        "phase": g["phase"],
+        "dealer": g["dealer"],
+        "turn": g["turn"],
+        "hands": [list(h) for h in g["hands"]],
+        "kitty": list(g["kitty"]),
+        "upCard": g["upCard"],
+        "trump": g["trump"],
+        "maker": g["maker"],
+        "alone": g["alone"],
+        "sittingOut": g["sittingOut"],
+        "passes": g["passes"],
+        "trick": [dict(p) for p in g["trick"]],
+        "completedTricks": [
+            dict(t, plays=[dict(p) for p in t["plays"]])
+            for t in g["completedTricks"]
+        ],
+        "tricks": list(g["tricks"]),
+        "scores": list(g["scores"]),
+        "handNumber": g["handNumber"],
+        "consecutivePassOuts": g.get("consecutivePassOuts", 0),
+        "results": [],
+        "message": g["message"],
+        "conceded": g["conceded"],
+        "startedAt": g["startedAt"],
+        "finishedAt": g["finishedAt"],
+    }
+
+
+def _apply_rollout_action(g, action, rng):
+    """In-place rule transition for cloned rollout states."""
+    kind, seat = action["type"], g["turn"]
+    if kind == "pass":
+        g["passes"] += 1
+        if g["passes"] == 4:
+            if g["phase"] == "bidding1":
+                g["phase"] = "bidding2"
+                g["passes"] = 0
+                g["turn"] = (g["dealer"] + 1) % 4
+            else:
+                g["phase"] = "round_complete"
+                g["passes"] = 0
+                g["handNumber"] += 1
+        else:
+            g["turn"] = (seat + 1) % 4
+    elif kind == "call":
+        g["trump"] = action["suit"]
+        g["maker"] = seat
+        g["alone"] = bool(action["alone"])
+        g["sittingOut"] = (seat + 2) % 4 if action["alone"] else None
+        if g["phase"] == "bidding1":
+            g["hands"][g["dealer"]].append(g["upCard"])
+            if g["upCard"] in g["kitty"]:
+                g["kitty"].remove(g["upCard"])
+            g["phase"] = "discard"
+            g["turn"] = g["dealer"]
+        else:
+            g["phase"] = "playing"
+            g["turn"] = next_active(g["dealer"], g["sittingOut"])
+    elif kind == "discard":
+        g["hands"][seat].remove(action["card"])
+        g["kitty"].append(action["card"])
+        g["phase"] = "playing"
+        g["turn"] = next_active(g["dealer"], g["sittingOut"])
+    elif kind == "play":
+        g["hands"][seat].remove(action["card"])
+        g["trick"].append(dict(seat=seat, card=action["card"]))
+        if len(g["trick"]) == (3 if g["alone"] else 4):
+            won = winner(g["trick"], g["trump"])
+            g["tricks"][won % 2] += 1
+            g["completedTricks"].append(dict(plays=list(g["trick"]), winner=won))
+            g["turn"] = won
+            g["phase"] = "trick_complete"
+        else:
+            g["turn"] = next_active(seat, g["sittingOut"])
+    elif kind == "advance":
+        if len(g["completedTricks"]) == 5:
+            maker = g["maker"] % 2
+            tricks = g["tricks"][maker]
+            side = 1 - maker if tricks < 3 else maker
+            points = 2 if tricks < 3 else (4 if g["alone"] else 2) if tricks == 5 else 1
+            g["scores"][side] += points
+            g["phase"] = "game_over" if max(g["scores"]) >= 10 else "round_complete"
+        else:
+            g["phase"] = "playing"
+            g["trick"] = []
+    return g
+
+
+def medium_action(g, voids=None):
     """Same hand valuation, discard and cooperative policy as browser Medium."""
     actions = legal_actions(g)
     seat, trump = g["turn"], g["trump"]
@@ -290,47 +410,98 @@ def medium_action(g):
     if g["phase"].startswith("bidding"):
         choices = [a for a in actions if a["type"] == "call" and not a["alone"]]
 
-        def power(a):
+        def evaluated(a):
             s = a["suit"]
             cards = list(hand)
             if g["phase"] == "bidding1" and seat == g["dealer"]:
                 cards.append(g["upCard"])
                 cards.remove(discard_choice(cards, s))
-            value = hand_value(cards, s)
+            raw = hand_value(cards, s)
+            value = raw
             if g["phase"] == "bidding1":
-                value += (
-                    0.25
-                    if g["dealer"] == (seat + 2) % 4
-                    else -0.2 if g["dealer"] % 2 != seat % 2 else 0
-                )
-            return value
+                if g["dealer"] == (seat + 2) % 4:
+                    value += 0.25
+                elif g["dealer"] % 2 != seat % 2:
+                    value -= _opponent_upcard_penalty(g["upCard"])
+            return value, raw
 
-        best = max(choices, key=power)
-        value = power(best)
-        return dict(best, alone=value >= 5) if value >= 2.65 else dict(type="pass")
+        scored = [(evaluated(a), a) for a in choices]
+        (value, raw), best = max(scored, key=lambda item: item[0][0])
+        my_score = g["scores"][seat % 2]
+        return (
+            dict(best, alone=my_score < 9 and raw >= 5.0)
+            if value >= 2.65
+            else dict(type="pass")
+        )
     if g["phase"] == "discard":
         return dict(type="discard", card=discard_choice(hand, trump))
     if g["phase"] == "playing":
         low = lambda a: strength(a["card"], trump)
         if g["trick"]:
             current = winner(g["trick"], trump)
+            if current % 2 == seat % 2:
+                trick_size = 3 if g["sittingOut"] is not None else 4
+                if len(g["trick"]) == trick_size - 1:
+                    return min(actions, key=low)
+                winning_card = next(
+                    p["card"] for p in g["trick"] if p["seat"] == current
+                )
+                partner_strong = (
+                    strength(winning_card, trump) >= 26
+                    if effective(winning_card, trump) == trump
+                    else winning_card[:-1] == "A"
+                )
+                if partner_strong:
+                    return min(actions, key=low)
+                winners = [
+                    a
+                    for a in actions
+                    if winner(g["trick"] + [dict(seat=seat, card=a["card"])], trump)
+                    == seat
+                ]
+                if not winners:
+                    return min(actions, key=low)
+                led = effective(g["trick"][0]["card"], trump)
+                in_suit = [a for a in winners if effective(a["card"], trump) == led]
+                if in_suit:
+                    return max(in_suit, key=low)
+                if (
+                    effective(winning_card, trump) != trump
+                    and winning_card[:-1] != "K"
+                ):
+                    cheap_trumps = [
+                        a
+                        for a in winners
+                        if effective(a["card"], trump) == trump
+                        and strength(a["card"], trump) < 29
+                    ]
+                    if cheap_trumps:
+                        return min(cheap_trumps, key=low)
+                return min(actions, key=low)
             winning = [
                 a
                 for a in actions
                 if winner(g["trick"] + [dict(seat=seat, card=a["card"])], trump) == seat
             ]
-            return min(
-                winning if current % 2 != seat % 2 and winning else actions, key=low
-            )
+            return min(winning if winning else actions, key=low)
         aces = [
             a
             for a in actions
-            if a["card"][0] == "A" and effective(a["card"], trump) != trump
+            if a["card"][:-1] == "A" and effective(a["card"], trump) != trump
         ]
         trumps = [a for a in actions if effective(a["card"], trump) == trump]
         plain = [a for a in actions if effective(a["card"], trump) != trump]
-        if seat % 2 == g["maker"] % 2 and len(trumps) >= 2:
-            return max(trumps, key=low)
+        known_voids = inferred_voids(g) if voids is None else voids
+        opponents_void_trump = all(
+            trump in known_voids[s]
+            for s in range(4)
+            if s % 2 != seat % 2 and s != g["sittingOut"]
+        )
+        if seat % 2 == g["maker"] % 2 and len(trumps) >= 2 and not opponents_void_trump:
+            top_trump = max(trumps, key=low)
+            top_strength = strength(top_trump["card"], trump)
+            if top_strength >= 26 or (len(trumps) >= 3 and top_strength >= 25):
+                return top_trump
         return (
             aces[0]
             if aces
@@ -342,7 +513,7 @@ def medium_action(g):
 
 
 def sample_game(g, rng):
-    """Sample from own hand and public history, respecting exposed voids."""
+    """Sample from own hand and public history, respecting exposed voids via backtracking."""
     seat = g["turn"]
     own = g["hands"][seat]
     plays = [p for t in g["completedTricks"] for p in t["plays"]] + g["trick"]
@@ -352,59 +523,100 @@ def sample_game(g, rng):
     if picked_up and seat == g["dealer"] and g["phase"] != "discard":
         dead.add(g["kitty"][-1])  # A dealer remembers only their own discard.
     unknown = [c for c in DECK if c not in own and c not in played and c not in dead]
-    voids = [set() for _ in range(4)]
-    for trick in [t["plays"] for t in g["completedTricks"]] + [g["trick"]]:
-        if trick:
-            led = effective(trick[0]["card"], g["trump"])
-            for p in trick[1:]:
-                if effective(p["card"], g["trump"]) != led:
-                    voids[p["seat"]].add(led)
-    # Try independent shuffles; invalid deals are discarded, never relaxed.
-    for _ in range(80):
-        rng.shuffle(unknown)
-        hands = [[], [], [], []]
-        hands[seat] = list(own)
-        offset = 0
-        for other in range(4):
-            if other == seat:
+    rng.shuffle(unknown)
+    voids = inferred_voids(g)
+    hands = [[], [], [], []]
+    hands[seat] = list(own)
+    capacity = [0 if s == seat else len(g["hands"][s]) for s in range(4)]
+    kitty_need = len(unknown) - sum(capacity)
+    if kitty_need < 0:
+        return None
+    capacity.append(kitty_need)
+    trump = g["trump"]
+    dealer = g["dealer"]
+    up_card = g["upCard"]
+    up_must_be_dealer = picked_up and g["phase"] == "discard"
+
+    def allowed(card, slot):
+        if slot == 4:
+            return not (up_must_be_dealer and card == up_card)
+        if slot == seat:
+            return False
+        if trump and effective(card, trump) in voids[slot]:
+            return False
+        if picked_up and card == up_card and slot != dealer:
+            return False
+        return True
+
+    # Most-constrained-variable ordering keeps backtracking fast even with tight voids.
+    unknown.sort(
+        key=lambda c: sum(1 for slot in range(5) if capacity[slot] > 0 and allowed(c, slot))
+    )
+    kitty_extra = []
+    attempts = 0
+
+    def assign(index):
+        nonlocal attempts
+        if index == len(unknown):
+            return True
+        attempts += 1
+        if attempts > 4000:
+            return False
+        card = unknown[index]
+        weighted = [
+            slot
+            for slot, count in enumerate(capacity)
+            if count > 0 and allowed(card, slot)
+            for _ in range(count)
+        ]
+        rng.shuffle(weighted)
+        seen_slots = set()
+        for slot in weighted:
+            if slot in seen_slots:
                 continue
-            count = len(g["hands"][other])
-            hands[other] = unknown[offset : offset + count]
-            offset += count
-        if any(
-            effective(c, g["trump"]) in voids[i] for i, h in enumerate(hands) for c in h
-        ):
-            continue
-        if (
-            picked_up
-            and g["phase"] == "discard"
-            and g["upCard"] not in hands[g["dealer"]]
-        ):
-            continue
-        # After pickup the upcard may be held, played or discarded by the dealer.
-        if picked_up and g["upCard"] not in own and g["upCard"] not in played:
-            if any(g["upCard"] in hands[i] for i in range(4) if i != g["dealer"]):
-                continue
-        # Completed hands cannot affect a rollout of the current hand. Avoid
-        # copying its growing achievement history at every simulated action.
-        sampled = copy.deepcopy({**g, "results": []})
-        sampled["hands"] = hands
-        sampled["kitty"] = unknown[offset:] + list(dead)
-        return sampled
-    return None
+            seen_slots.add(slot)
+            capacity[slot] -= 1
+            if slot < 4:
+                hands[slot].append(card)
+            else:
+                kitty_extra.append(card)
+            if assign(index + 1):
+                return True
+            if slot < 4:
+                hands[slot].pop()
+            else:
+                kitty_extra.pop()
+            capacity[slot] += 1
+        return False
+
+    if not assign(0):
+        return None
+    sampled = _clone_rollout_game(g)
+    sampled["hands"] = hands
+    sampled["kitty"] = kitty_extra + list(dead)
+    return sampled
 
 
 def simulated_value(g, action, side, rng):
-    before = g["scores"][side] - g["scores"][1 - side]
+    my_before = g["scores"][side]
+    opp_before = g["scores"][1 - side]
     hand_number = g["handNumber"]
-    g = apply_action(g, action, rng)
+    state = _clone_rollout_game(g)
+    _apply_rollout_action(state, action, rng)
     for _ in range(40):
-        if g["handNumber"] != hand_number:
-            return 0  # Eight passes: a fresh, unobserved deal.
-        if g["phase"] in ("round_complete", "game_over"):
-            return g["scores"][side] - g["scores"][1 - side] - before
-        g = apply_action(g, medium_action(g), rng)
-    return 0
+        if state["handNumber"] != hand_number:
+            return 0.0  # Eight passes: a fresh, unobserved deal.
+        if state["phase"] in ("round_complete", "game_over"):
+            my_after = min(10, state["scores"][side])
+            opp_after = min(10, state["scores"][1 - side])
+            delta = (my_after - my_before) - (opp_after - opp_before)
+            if my_after >= 10:
+                delta += 6.0
+            elif opp_after >= 10:
+                delta -= 6.0
+            return float(delta)
+        _apply_rollout_action(state, medium_action(state), rng)
+    return 0.0
 
 
 def bot_action(g, rng=None, cooperate=None):
@@ -418,24 +630,32 @@ def bot_action(g, rng=None, cooperate=None):
                 return dict(basic, alone=False)
             calls = [a for a in actions if a["type"] == "call" and not a["alone"]]
             return rng.choice(calls) if rng.random() < 0.12 else dict(type="pass")
-        return rng.choice(actions)
+        return basic if rng.random() < 0.7 else rng.choice(actions)
     if g["difficulty"] == "medium" or len(actions) == 1:
         return basic
-    totals = [0] * len(actions)
+    side = g["turn"] % 2
+    candidates = (
+        [a for a in actions if not (a["type"] == "call" and a["alone"])]
+        if g["phase"].startswith("bidding") and g["scores"][side] >= 9
+        else actions
+    )
+    totals = [0.0] * len(candidates)
     samples = 0
     for i in range(dict(hard=32, harder=128, hardest=384)[g["difficulty"]]):
         sampled = sample_game(g, rng)
         if sampled:
-            for index, action in enumerate(actions):
-                totals[index] += simulated_value(sampled, action, g["turn"] % 2, rng)
+            for index, action in enumerate(candidates):
+                totals[index] += simulated_value(sampled, action, side, rng)
             samples += 1
         if cooperate and i % 4 == 0:
             cooperate()
     if not samples:
         return basic
-    best = max(range(len(actions)), key=lambda i: totals[i])
-    baseline = actions.index(basic)
+    best = max(range(len(candidates)), key=lambda i: totals[i])
+    baseline = candidates.index(basic) if basic in candidates else -1
     margin = dict(hard=0.4, harder=0.12, hardest=0.04)[g["difficulty"]]
     return (
-        actions[best] if (totals[best] - totals[baseline]) / samples > margin else basic
+        candidates[best]
+        if baseline < 0 or (totals[best] - totals[baseline]) / samples > margin
+        else basic
     )

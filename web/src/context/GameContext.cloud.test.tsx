@@ -242,3 +242,86 @@ it("keeps pending offline progress when the first load fails and retries it on r
    );
    await waitFor(() => expect(result.current.saved).toBe(true));
 });
+
+it("preserves revisions and game reference across focus refresh and avoids stale load rollback", async () => {
+   const initial = newGame("easy", "Alice");
+   localStorage.setItem(
+      "euchre.saved-game.v1:alice",
+      JSON.stringify({ game: initial, revision: 1, pending: false })
+   );
+   mocks.load.mockResolvedValueOnce({ game: initial, revision: 1 });
+   const { result } = renderHook(useGame, { wrapper: GameProvider });
+   await waitFor(() => expect(result.current.game?.id).toBe(initial.id));
+
+   // Commit two moves so live revision advances to 3 (ahead of mount-time cached.revision = 1).
+   act(() => result.current.act(legalActions(result.current.game!)[0]));
+   await waitFor(() => expect(result.current.saved).toBe(true));
+   act(() => result.current.act(legalActions(result.current.game!)[0]));
+   await waitFor(() => expect(result.current.saved).toBe(true));
+   expect(mocks.save).toHaveBeenLastCalledWith("alice", expect.anything(), 2);
+
+   const settledRef = result.current.game!;
+   // Focus refresh returning identical state at revision 3 preserves object reference.
+   mocks.load.mockResolvedValueOnce({
+      game: structuredClone(settledRef),
+      revision: 3,
+   });
+   act(() => window.dispatchEvent(new Event("focus")));
+   await waitFor(() => expect(mocks.load).toHaveBeenCalledTimes(2));
+   expect(result.current.game).toBe(settledRef);
+
+   // A slow focus load must not overwrite revision with mount-time cached.revision (1)
+   // or roll back a move made while load() is in flight.
+   let resolveSlowLoad: (value: { game: Game; revision: number }) => void =
+      () => {};
+   mocks.load.mockImplementationOnce(
+      () =>
+         new Promise((resolve) => {
+            resolveSlowLoad = resolve;
+         })
+   );
+   act(() => window.dispatchEvent(new Event("focus")));
+   const beforeMove = result.current.game!;
+   act(() => result.current.act(legalActions(beforeMove)[0]));
+   const afterMove = result.current.game!;
+   // flush() waits while reading is in progress.
+   expect(mocks.save).toHaveBeenCalledTimes(2);
+   await act(async () =>
+      resolveSlowLoad({ game: structuredClone(beforeMove), revision: 3 })
+   );
+   await waitFor(() => expect(mocks.save).toHaveBeenCalledTimes(3));
+   expect(mocks.save).toHaveBeenLastCalledWith("alice", afterMove, 3);
+   expect(result.current.game).toEqual(afterMove);
+});
+
+it("clears legacy guest GAME_KEY when conceding another saved guest game", async () => {
+   mocks.user = null;
+   const first = newGame("easy", "You");
+   const second = newGame("medium", "You");
+   localStorage.setItem(GAME_KEY, JSON.stringify(first));
+   localStorage.setItem(
+      "euchre.game-owner.v1",
+      JSON.stringify({ gameId: first.id, userId: null })
+   );
+   localStorage.setItem(
+      "euchre.guest-games.v1",
+      JSON.stringify({ [first.id]: first, [second.id]: second })
+   );
+   const { result } = renderHook(useGame, { wrapper: GameProvider });
+   await waitFor(() => expect(result.current.loading).toBe(false));
+   // Switch active game to second, then concede first.
+   await act(async () => result.current.resumeSaved(second.id));
+   expect(result.current.game?.id).toBe(second.id);
+   // Simulate another tab having written first into legacy GAME_KEY.
+   localStorage.setItem(GAME_KEY, JSON.stringify(first));
+   localStorage.setItem(
+      "euchre.game-owner.v1",
+      JSON.stringify({ gameId: first.id, userId: null })
+   );
+   await act(async () => result.current.concedeSaved(first.id));
+   expect(localStorage.getItem(GAME_KEY)).toBeNull();
+   expect(localStorage.getItem("euchre.game-owner.v1")).toBeNull();
+   expect(
+      JSON.parse(localStorage.getItem("euchre.guest-games.v1") || "{}")
+   ).not.toHaveProperty(first.id);
+});

@@ -466,10 +466,10 @@ export function computeAchievements(
    };
    let streak = 0;
    for (const r of results) {
+      if (r.conceded) continue;
       counts.loners += r.loners;
       counts.marches += r.marches;
       counts.euchres += r.euchres;
-      if (r.conceded) continue;
       if (r.won) {
          counts.wins++;
          streak++;

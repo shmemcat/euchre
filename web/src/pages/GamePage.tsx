@@ -64,11 +64,11 @@ function seatBadge(game: Game, seat: Seat): string {
 function hint(game: Game): string {
    if (["trick_complete", "round_complete", "game_over"].includes(game.phase))
       return game.message;
-   if (game.sittingOut === 0) return "Your partner is playing alone.";
    if (game.phase === "discard")
       return game.turn === 0
          ? "Choose a card to discard."
          : `${seatName(game, game.turn)} is discarding…`;
+   if (game.sittingOut === 0) return "Your partner is playing alone.";
    if (game.phase === "bidding1" || game.phase === "bidding2")
       return `${seatName(game, game.turn)} is choosing trump…`;
    if (game.turn !== 0) return `${seatName(game, game.turn)} is playing…`;
@@ -167,7 +167,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
       !!game &&
          !inputBlocked &&
          game.turn === 0 &&
-         game.sittingOut !== 0 &&
+         (game.phase === "discard" || game.sittingOut !== 0) &&
          ["bidding1", "bidding2", "discard", "playing"].includes(game.phase),
       game
          ? `${game.id}:${game.handNumber}:${game.phase}:${game.completedTricks.length}:${game.trick.length}:${game.passes}`

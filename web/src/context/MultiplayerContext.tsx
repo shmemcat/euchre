@@ -182,21 +182,47 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
          },
       });
       socket.current = client;
+      const routeMembership = () => {
+         const match = window.location.pathname.match(
+            /\/game\/(?:lobby|multi-play)\/([^/?#]+)/i
+         );
+         if (!match) return null;
+         const code = decodeURIComponent(match[1]).trim().toUpperCase();
+         const known = readStorage<
+            Record<string, { code: string; token: string }>
+         >(key + ":games", {});
+         return (
+            known[code] ??
+            (active.current?.code === code ? active.current : null)
+         );
+      };
+      const pruneCode = (code?: string | null) => {
+         const target = code?.trim().toUpperCase();
+         if (target) {
+            const known = readStorage<
+               Record<string, { code: string; token: string }>
+            >(key + ":games", {});
+            if (target in known) {
+               delete known[target];
+               writeStorage(key + ":games", known);
+            }
+         }
+         if (!target || active.current?.code === target) {
+            removeStorage(key);
+            active.current = null;
+            setResumeCode(null);
+         }
+      };
       client.on("connect", () => {
          setConnected(true);
          setError("");
-         if (
-            active.current &&
-            /\/game\/(lobby|multi-play)\//.test(window.location.pathname)
-         )
-            void command({ type: "watch", ...active.current }).catch((e) => {
+         const membership = routeMembership();
+         if (membership)
+            void command({ type: "watch", ...membership }).catch((e) => {
                setError(e.message);
                // Expired invitations must not trap the player in an old table.
-               if (/not found|expired/.test(e.message)) {
-                  removeStorage(key);
-                  active.current = null;
-                  setResumeCode(null);
-               }
+               if (/not found|expired/.test(e.message))
+                  pruneCode(membership.code);
             });
       });
       client.on("disconnect", () => setConnected(false));
@@ -207,13 +233,13 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
          },
          () => {
             if (!client.connected) client.connect();
-            else if (
-               active.current &&
-               /\/game\/(lobby|multi-play)\//.test(window.location.pathname)
-            )
-               void command({ type: "watch", ...active.current }).catch((e) =>
-                  setError(e.message)
-               );
+            else {
+               const membership = routeMembership();
+               if (membership)
+                  void command({ type: "watch", ...membership }).catch((e) =>
+                     setError(e.message)
+                  );
+            }
          }
       );
       let retry = 0;
@@ -241,11 +267,7 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
          if (socket.current !== client) return;
          setLobby(state.lobby);
          setGame(state.game);
-         if (state.lobby.status === "closed") {
-            removeStorage(key);
-            active.current = null;
-            setResumeCode(null);
-         }
+         if (state.lobby.status === "closed") pruneCode(state.lobby.code);
       });
       client.connect();
       return () => {

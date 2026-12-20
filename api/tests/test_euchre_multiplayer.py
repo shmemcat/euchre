@@ -1569,3 +1569,51 @@ def test_bot_job_exception_cleans_up_jobs_registry_in_finally(tables, monkeypatc
     before_state = mp.job_state(table)
     tasks[-1]()
     assert mp.job_state(table) != before_state
+
+
+def test_join_preserves_utc_offset_minutes_for_non_host_participants(tables):
+    connect, tasks, mp = tables
+    host, guest = connect(), connect()
+    code = cmd(host, "create", name="Host", utcOffsetMinutes=420)["code"]
+    assert cmd(guest, "watch", code=code)["ok"]
+    assert cmd(guest, "join", seat=1, name="Guest", utcOffsetMinutes=-300)["ok"]
+    assert cmd(host, "start")["ok"]
+    table = mp.get_table(code)
+    assert table["seats"][1]["utcOffsetMinutes"] == -300
+    by_seat = {p["seat"]: p for p in table["participants"]}
+    assert by_seat[0]["utcOffsetMinutes"] == 420
+    assert by_seat[1]["utcOffsetMinutes"] == -300
+
+
+def test_unwatch_normalizes_lowercase_lobby_code(tables):
+    connect, tasks, mp = tables
+    host = connect()
+    code = cmd(host, "create", name="Host")["code"]
+    assert any(c.get("code") == code for c in mp._clients.values())
+    assert cmd(host, "unwatch", code=code.lower())["ok"]
+    assert not any(c.get("code") == code for c in mp._clients.values())
+
+
+def test_rematch_clears_bot_seats_including_departed_human_names(tables):
+    connect, tasks, mp = tables
+    host, guest, partner = connect(), connect(), connect()
+    code = cmd(host, "create", name="Host")["code"]
+    join(guest, code, 1, "Departing Dave")
+    join(partner, code, 2, "Partner Pat")
+    assert cmd(host, "start")["ok"]
+    assert cmd(guest, "leave")["ok"]
+    table = mp.get_table(code)
+    assert table["seats"][1]["bot"] is True
+    table["game"].update(
+        phase="game_over",
+        scores=[10, 4],
+        finishedAt=datetime.now(timezone.utc).isoformat(),
+    )
+    mp.record_results(table)
+    mp.save(table)
+    assert cmd(host, "rematch")["ok"]
+    assert table["status"] == "waiting"
+    assert table["seats"][1] is None
+    assert table["seats"][3] is None
+    assert table["seats"][0]["name"] == "Host"
+    assert table["seats"][2]["name"] == "Partner Pat"

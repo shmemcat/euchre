@@ -136,10 +136,16 @@ export function useSavedGames() {
       status:
          entry.mode === "bot"
             ? "Ready to resume"
-            : entry.game?.turn === entry.lobby?.seat
-            ? "Your turn"
             : entry.lobby?.status === "finished"
             ? "Between games"
+            : entry.game &&
+              entry.lobby?.seat !== null &&
+              (entry.game.phase === "round_complete"
+                 ? !entry.game.nextHandReady?.[0]
+                 : entry.game.phase !== "trick_complete" &&
+                   entry.game.phase !== "game_over" &&
+                   entry.game.turn === 0)
+            ? "Your turn"
             : "Waiting for players",
       multiplayer: entry.mode === "multiplayer",
       concedeDisabled: entry.mode === "multiplayer" && !multi.connected,

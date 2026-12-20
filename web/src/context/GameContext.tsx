@@ -100,6 +100,8 @@ export function GameProvider({ children }: { children: ReactNode }) {
       let stopped = false,
          writing = false,
          reading = false;
+      let generation = 0;
+      let currentGame: Game | null = null;
       let pending: Game | null = null;
       let selectedId: string | null = null;
       const waiters: (() => void)[] = [];
@@ -122,6 +124,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
                   "Let your current game finish saving before starting another."
                );
             writing = true;
+            generation += 1;
             setSaved(false);
             try {
                const snapshot = await client!.save(userId, next, 0);
@@ -138,7 +141,9 @@ export function GameProvider({ children }: { children: ReactNode }) {
             }
          },
          push(next) {
+            generation += 1;
             selectedId = next.id;
+            currentGame = next;
             pending = next;
             writeStorage(cacheKey(userId), {
                game: next,
@@ -157,6 +162,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
                );
             setLoading(true);
             reading = true;
+            generation += 1;
             try {
                const snapshot = await client!.load(userId, id);
                if (stopped) return;
@@ -187,6 +193,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
                snapshot.revision
             );
             if (stopped) return;
+            generation += 1;
             recordFinished(finished, userId);
             if (selectedId === id) accept(result);
             window.dispatchEvent(new Event("euchre:saved-games"));
@@ -206,6 +213,16 @@ export function GameProvider({ children }: { children: ReactNode }) {
          }
       };
       const accept = (snapshot: SavedGame, dirty = false) => {
+         const previousRev = snapshot.game
+            ? revisions.get(snapshot.game.id)
+            : undefined;
+         const unchanged =
+            !dirty &&
+            snapshot.game !== null &&
+            currentGame !== null &&
+            currentGame.id === snapshot.game.id &&
+            previousRev === snapshot.revision &&
+            JSON.stringify(currentGame) === JSON.stringify(snapshot.game);
          selectedId = snapshot.game?.id ?? null;
          if (snapshot.game) {
             revisions.set(snapshot.game.id, snapshot.revision);
@@ -213,11 +230,14 @@ export function GameProvider({ children }: { children: ReactNode }) {
             if (!dirty) clearLegacy(snapshot.game.id);
          }
          writeStorage(cacheKey(userId), { ...snapshot, pending: dirty });
-         setGame(snapshot.game);
+         if (!unchanged) {
+            currentGame = snapshot.game;
+            setGame(snapshot.game);
+         }
          setSaved(!dirty);
       };
       async function flush() {
-         if (stopped || writing || !session.ready) return;
+         if (stopped || writing || reading || !session.ready) return;
          writing = true;
          try {
             while (pending && !stopped) {
@@ -228,6 +248,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
                   revisions.get(next.id) ?? 0
                );
                if (stopped) return;
+               generation += 1;
                revisions.set(next.id, snapshot.revision);
                clearLegacy(next.id);
                if (pending === next) pending = null;
@@ -246,6 +267,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
             if (stopped) return;
             if (e instanceof SaveConflict) {
                pending = null;
+               generation += 1;
                accept(e.snapshot);
             } else setSaved(false);
             setError(
@@ -263,6 +285,8 @@ export function GameProvider({ children }: { children: ReactNode }) {
             return;
          }
          reading = true;
+         const loadGeneration = generation;
+         let shouldFlush = false;
          try {
             const requested =
                new URLSearchParams(window.location.search).get("game_id") ??
@@ -276,11 +300,12 @@ export function GameProvider({ children }: { children: ReactNode }) {
                pending ?? (initial && cached?.pending ? cached.game : null);
             if (unsynced) {
                const revision =
-                  cached?.game?.id === unsynced.id
+                  initial && cached?.game?.id === unsynced.id
                      ? cached.revision
                      : revisions.get(unsynced.id) ?? 0;
                accept({ game: unsynced, revision }, true);
                pending = unsynced;
+               shouldFlush = true;
             } else if (
                initial &&
                !remote.game &&
@@ -289,12 +314,22 @@ export function GameProvider({ children }: { children: ReactNode }) {
             ) {
                accept({ game: legacy, revision: 0 }, true);
                pending = legacy;
-            } else {
-               pending = null;
-               accept(remote);
+               shouldFlush = true;
+            } else if (generation === loadGeneration) {
+               const currentRev = remote.game
+                  ? revisions.get(remote.game.id)
+                  : undefined;
+               if (
+                  !remote.game ||
+                  selectedId !== remote.game.id ||
+                  currentRev === undefined ||
+                  remote.revision >= currentRev
+               ) {
+                  pending = null;
+                  accept(remote);
+               }
             }
             setError("");
-            await flush();
          } catch (e) {
             if (!stopped) {
                if (initial && cached) {
@@ -311,6 +346,8 @@ export function GameProvider({ children }: { children: ReactNode }) {
             reading = false;
             if (!stopped) setLoading(false);
          }
+         if (shouldFlush || (pending && !stopped && session.ready))
+            await flush();
       };
       void refresh(true);
       const retry = () => {
@@ -409,7 +446,6 @@ export function GameProvider({ children }: { children: ReactNode }) {
          if (!client || !user)
             writeStorage("euchre.game-owner.v1", owner.current);
          setGame(next);
-         cloud.current?.push(next);
       },
       [user?.id, user?.name, saved]
    );
@@ -494,6 +530,16 @@ export function GameProvider({ children }: { children: ReactNode }) {
       delete games[id];
       if (!writeStorage("euchre.guest-games.v1", games))
          throw new Error("Your browser couldn’t remove this save.");
+      const legacy = loadGame();
+      if (legacy?.id === id) {
+         removeStorage(GAME_KEY);
+         const legacyOwner = readStorage<{
+            gameId: string;
+            userId: string | null;
+         } | null>("euchre.game-owner.v1", null);
+         if (legacyOwner?.gameId === id && legacyOwner.userId === null)
+            removeStorage("euchre.game-owner.v1");
+      }
       if (game?.id === id) setGame(concede(game));
       window.dispatchEvent(new Event("euchre:saved-games"));
    };

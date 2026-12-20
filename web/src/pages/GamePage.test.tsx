@@ -1504,4 +1504,29 @@ describe("Quiet Table game controls", () => {
       act(() => vi.advanceTimersByTime(1250));
       expect(takeAction).toHaveBeenCalledWith({ type: "pass" });
    });
+
+   it("prompts the dealer to discard even when sitting out on partner's lone order-up", () => {
+      const game = fixture({
+         phase: "discard",
+         dealer: 0,
+         turn: 0,
+         maker: 2,
+         alone: true,
+         sittingOut: 0,
+         trump: "s",
+         hands: [
+            ["As", "Ks", "Qs", "10s", "9s", "Ah"],
+            ["9h", "10h", "Jh", "Qh", "Kh"],
+            ["Js", "Jc", "Ac", "Kc", "Qc"],
+            ["9d", "10d", "Jd", "Qd", "Kd"],
+         ],
+      });
+      board(game);
+      expect(
+         screen.getAllByText("Choose a card to discard.").length
+      ).toBeGreaterThan(0);
+      expect(
+         screen.queryByText("Your partner is playing alone.")
+      ).not.toBeInTheDocument();
+   });
 });
