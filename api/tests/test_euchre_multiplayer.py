@@ -527,6 +527,16 @@ def test_game_actions_survive_unrelated_watch_updates_but_not_duplicate_moves(ta
     )["ok"]
     spectator = connect()
     assert cmd(spectator, "watch", code=code)["ok"]
+    # Benign focus/presence watches do not bump revision.
+    assert table["revision"] == displayed["revision"]
+    # An actual seat metadata change bumps revision without invalidating actionToken.
+    assert cmd(
+        clients[other],
+        "watch",
+        code=code,
+        token=table["seats"][other]["token"],
+        utcOffsetMinutes=-420,
+    )["ok"]
     assert table["revision"] > displayed["revision"]
     # Legacy clients remain protected by their exact revision.
     assert not cmd(
@@ -706,6 +716,7 @@ def test_disconnect_restart_and_reconnect_restore_the_same_seat_without_a_deadli
     assert cmd(host, "start")["ok"]
     table = mp.get_table(code)
     table["game"].update(phase="bidding1", turn=0, passes=0)
+    mp.save(table)
     assert cmd(host, "watch", code=code, token=token)["ok"]
     before = copy.deepcopy(table["game"])
     tasks.clear()
@@ -1256,3 +1267,305 @@ def test_signed_in_arrival_uses_account_name_and_waiting_room_survives_reload(
     assert len(view["unseated"]) == 1
     assert view["memberName"] == "existing_hearts"
     assert not view["needsName"]
+
+
+def test_account_deletion_on_active_turn_schedules_bot_and_broadcasts(
+    tables, accounts, existing_user
+):
+    from euchre_server import app
+    from tests.conftest import add_profile
+
+    connect, tasks, mp = tables
+    add_profile(app, 43, "player_two")
+    add_profile(app, 44, "player_three")
+    sign_in(accounts)
+    p2_http, p3_http = app.test_client(), app.test_client()
+    sign_in(p2_http, "player_two")
+    sign_in(p3_http, "player_three")
+    p1, p2, p3 = connect(accounts), connect(p2_http), connect(p3_http)
+    code = cmd(p1, "create")["code"]
+    join(p2, code, 1)
+    join(p3, code, 2)
+    assert cmd(p1, "start")["ok"]
+    table = mp.get_table(code)
+    table["game"].update(phase="bidding1", turn=0, passes=0)
+    mp.save(table)
+    mp._jobs.clear()
+    tasks.clear()
+    p2.get_received(mp.NS)
+    p3.get_received(mp.NS)
+
+    assert post(accounts, "delete").status_code == 200
+    updated = mp.get_table(code)
+    assert updated["status"] == "playing"
+    assert updated["seats"][0]["bot"] is True
+    assert updated["seats"][0]["name"] == "Bot 1"
+    assert "userId" not in updated["seats"][0]
+    assert updated["host"] == updated["seats"][1]["token"]
+    assert not any(c.get("userId") == 42 for c in mp._clients.values())
+
+    p2_view = state(p2)
+    p3_view = state(p3)
+    assert p2_view["lobby"]["isHost"] is True
+    assert p2_view["lobby"]["seats"][0]["status"] == "ai"
+    assert p3_view["lobby"]["seats"][0]["status"] == "ai"
+    assert code in mp._jobs and len(tasks) == 1
+
+    before_state = mp.job_state(updated)
+    tasks[-1]()
+    assert mp.job_state(mp.get_table(code)) != before_state
+
+
+def test_account_deletion_during_round_complete_advances_when_remaining_ready(
+    tables, accounts, existing_user
+):
+    from euchre_server import app
+    from tests.conftest import add_profile
+
+    connect, tasks, mp = tables
+    add_profile(app, 43, "player_two")
+    add_profile(app, 44, "player_three")
+    sign_in(accounts)
+    p2_http, p3_http = app.test_client(), app.test_client()
+    sign_in(p2_http, "player_two")
+    sign_in(p3_http, "player_three")
+    p1, p2, p3 = connect(accounts), connect(p2_http), connect(p3_http)
+    code = cmd(p1, "create")["code"]
+    join(p2, code, 1)
+    join(p3, code, 2)
+    assert cmd(p1, "start")["ok"]
+    table = mp.get_table(code)
+    summary = passed_out(table)
+    assert ready(p2, summary)["ok"]
+    assert ready(p3, summary)["ok"]
+    assert table["game"]["phase"] == "round_complete"
+    mp._jobs.clear()
+    tasks.clear()
+    p2.get_received(mp.NS)
+
+    assert post(accounts, "delete").status_code == 200
+    updated = mp.get_table(code)
+    assert updated["status"] == "playing"
+    assert updated["game"]["phase"] == "bidding1"
+    assert updated["game"]["handNumber"] == summary["handNumber"] + 1
+    assert "nextHandReady" not in updated["game"]
+    assert state(p2)["game"]["phase"] == "bidding1"
+    if updated["seats"][updated["game"]["turn"]].get("bot"):
+        assert code in mp._jobs and len(tasks) == 1
+
+    # Persisted snapshot reflects the advanced hand after reload.
+    mp._tables.clear()
+    reloaded = mp.get_table(code)
+    assert reloaded["game"]["phase"] == "bidding1"
+    assert reloaded["game"]["handNumber"] == summary["handNumber"] + 1
+
+
+def test_account_deletion_cancels_two_player_game_and_broadcasts_closed(
+    tables, accounts, existing_user
+):
+    from euchre_server import app
+    from euchre_server.game_limits import open_games
+    from euchre_server.models import EuchreGameResult
+    from euchre_server.storage_cleanup import open_table_count
+    from tests.conftest import add_profile
+
+    connect, tasks, mp = tables
+    add_profile(app, 43, "player_two")
+    sign_in(accounts)
+    p2_http = app.test_client()
+    sign_in(p2_http, "player_two")
+    p1, p2 = connect(accounts), connect(p2_http)
+    code = cmd(p1, "create")["code"]
+    join(p2, code, 1)
+    assert cmd(p1, "start")["ok"]
+    p2.get_received(mp.NS)
+
+    assert post(accounts, "delete").status_code == 200
+    updated = mp.get_table(code)
+    assert updated["status"] == "closed"
+    assert updated["closedReason"] == "one_player"
+    assert updated["game"]["phase"] == "game_over"
+    assert updated["game"]["cancelled"] is True
+    assert updated["game"]["conceded"] is True
+    assert "_closed_at" in updated
+    assert open_table_count() == 0
+    assert open_games("account:43") == 0
+    assert EuchreGameResult.query.count() == 0
+
+    p2_view = state(p2)
+    assert p2_view["lobby"]["status"] == "closed"
+    assert p2_view["lobby"]["closedReason"] == "one_player"
+
+
+@pytest.mark.parametrize("lobby_status", ["waiting", "playing"])
+def test_account_deletion_closes_empty_tables_and_enables_compaction(
+    tables, accounts, existing_user, lobby_status
+):
+    from euchre_server.extensions import db
+    from euchre_server.models import EuchreGameResult, EuchreTable
+    from euchre_server.storage_cleanup import (
+        RETENTION_SECONDS,
+        cleanup_closed_games,
+        open_table_count,
+    )
+
+    connect, tasks, mp = tables
+    sign_in(accounts)
+    host = connect(accounts)
+    code = cmd(host, "create")["code"]
+    if lobby_status == "playing":
+        assert cmd(host, "start")["ok"]
+
+    assert post(accounts, "delete").status_code == 200
+    updated = mp.get_table(code)
+    assert updated["status"] == "closed"
+    assert updated["host"] is None
+    assert "_closed_at" in updated
+    if lobby_status == "playing":
+        assert updated["closedReason"] == "empty"
+        assert updated["game"]["phase"] == "game_over"
+        assert updated["game"]["cancelled"] is True
+    assert open_table_count() == 0
+    assert EuchreGameResult.query.count() == 0
+
+    # Once retention passes, storage cleanup compacts the closed table.
+    row = db.session.get(EuchreTable, code)
+    future = updated["_closed_at"] + RETENTION_SECONDS + 1
+    row.updated_at = datetime.utcfromtimestamp(updated["_closed_at"])
+    db.session.commit()
+    assert cleanup_closed_games(future)["tables_compacted"] == 1
+    assert json.loads(db.session.get(EuchreTable, code).snapshot)["_storage_pruned"] is True
+
+
+def test_account_deletion_of_unseated_member_keeps_solo_multiplayer_game_running(
+    tables, accounts, existing_user
+):
+    from euchre_server import app
+    from tests.conftest import add_profile
+
+    connect, tasks, mp = tables
+    add_profile(app, 43, "spectator_user")
+    sign_in(accounts)
+    spec_http = app.test_client()
+    sign_in(spec_http, "spectator_user")
+    host, spec = connect(accounts), connect(spec_http)
+    code = cmd(host, "create")["code"]
+    assert cmd(spec, "watch", code=code)["ok"]
+    assert cmd(host, "start")["ok"]
+
+    assert post(spec_http, "delete").status_code == 200
+    updated = mp.get_table(code)
+    assert updated["status"] == "playing"
+    assert updated["unseated"] == {}
+    assert updated["game"]["phase"] != "game_over"
+
+
+def test_account_deletion_in_waiting_lobby_migrates_host_and_broadcasts(
+    tables, accounts, existing_user
+):
+    from euchre_server import app
+    from tests.conftest import add_profile
+
+    connect, tasks, mp = tables
+    add_profile(app, 43, "player_two")
+    sign_in(accounts)
+    p2_http = app.test_client()
+    sign_in(p2_http, "player_two")
+    host, guest = connect(accounts), connect(p2_http)
+    code = cmd(host, "create")["code"]
+    join(guest, code, 2)
+    guest.get_received(mp.NS)
+
+    assert post(accounts, "delete").status_code == 200
+    updated = mp.get_table(code)
+    assert updated["status"] == "waiting"
+    assert updated["seats"][0] is None
+    assert updated["host"] == updated["seats"][2]["token"]
+    assert state(guest)["lobby"]["isHost"] is True
+
+
+def test_watch_on_focus_does_not_bump_revision_save_or_abort_active_bot_job(
+    tables, monkeypatch
+):
+    connect, tasks, mp = tables
+    host, guest = connect(), connect()
+    created = cmd(host, "create", name="Host", utcOffsetMinutes=420)
+    code = created["code"]
+    join(guest, code, 2, "Guest")
+    assert cmd(host, "start")["ok"]
+    table = mp.get_table(code)
+    table["game"].update(phase="bidding1", turn=1, passes=0)
+    mp.save(table)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(host, "watch", code=code, token=created["token"], utcOffsetMinutes=420)[
+        "ok"
+    ]
+    assert code in mp._jobs and len(tasks) == 1
+    active_job = tasks[0]
+
+    rev_before = table["revision"]
+    save_calls = []
+    real_save = mp.save
+    monkeypatch.setattr(mp, "save", lambda t: save_calls.append(t["code"]) or real_save(t))
+    host.get_received(mp.NS)
+    guest.get_received(mp.NS)
+
+    # Repeated focus/tab-switch watches must not bump revision, write DB, or broadcast to peers.
+    for _ in range(3):
+        assert cmd(
+            host, "watch", code=code, token=created["token"], utcOffsetMinutes=420
+        )["ok"]
+    assert table["revision"] == rev_before
+    assert save_calls == []
+    assert len(tasks) == 1
+    assert state(host)["lobby"]["revision"] == rev_before
+    assert guest.get_received(mp.NS) == []
+
+    # Even if another seat updates its timezone offset, the active bot job still finishes cleanly.
+    assert cmd(
+        guest,
+        "watch",
+        code=code,
+        token=table["seats"][2]["token"],
+        utcOffsetMinutes=-420,
+    )["ok"]
+    assert table["revision"] == rev_before + 1
+    assert len(tasks) == 1
+
+    before_state = mp.job_state(table)
+    active_job()
+    assert mp.job_state(table) != before_state
+
+
+def test_bot_job_exception_cleans_up_jobs_registry_in_finally(tables, monkeypatch):
+    connect, tasks, mp = tables
+    host = connect()
+    created = cmd(host, "create", name="Host")
+    code = created["code"]
+    assert cmd(host, "start")["ok"]
+    table = mp.get_table(code)
+    table["game"].update(phase="bidding1", turn=1, passes=0)
+    mp.save(table)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(host, "watch", code=code, token=created["token"])["ok"]
+    assert code in mp._jobs and len(tasks) == 1
+
+    real_bot_action = mp.bot_action
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("unexpected bot error")
+
+    monkeypatch.setattr(mp, "bot_action", explode)
+    with pytest.raises(RuntimeError, match="unexpected bot error"):
+        tasks[-1]()
+    # _jobs[code] must be cleared by finally so table automation is never permanently frozen.
+    assert code not in mp._jobs
+
+    monkeypatch.setattr(mp, "bot_action", real_bot_action)
+    assert cmd(host, "watch", code=code, token=created["token"])["ok"]
+    assert code in mp._jobs and len(tasks) == 2
+    before_state = mp.job_state(table)
+    tasks[-1]()
+    assert mp.job_state(table) != before_state

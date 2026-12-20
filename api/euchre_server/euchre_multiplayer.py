@@ -403,6 +403,81 @@ def start_match(table, difficulty):
     table.update(game=new_game(difficulty), status="playing", _has_started=True)
 
 
+def apply_table_transitions(table, *, departed_seated_human=False):
+    humans = [
+        s for s in table["seats"] if s and s.get("token") and not s.get("bot")
+    ]
+    if (
+        table["status"] == "playing"
+        and table.get("game")
+        and table["game"]["phase"] != "game_over"
+        and len(humans) <= 1
+        and (
+            departed_seated_human
+            or not humans
+            or any(p.get("conceded") for p in table["participants"])
+        )
+    ):
+        table["game"].update(
+            phase="game_over",
+            conceded=True,
+            cancelled=True,
+            finishedAt=datetime.now(timezone.utc).isoformat(),
+            message="The game closed because everyone else conceded.",
+        )
+        table.update(
+            status="closed",
+            closedReason="one_player" if humans else "empty",
+        )
+    g = table.get("game")
+    if g and g["phase"] == "round_complete":
+        ready = g.setdefault("nextHandReady", [False] * 4)
+        human_seats = [
+            i
+            for i, s in enumerate(table["seats"])
+            if s and s.get("token") and not s.get("bot")
+        ]
+        if human_seats and all(ready[i] for i in human_seats):
+            table["game"] = apply_action(g, dict(type="advance"))
+            table["game"].pop("nextHandReady", None)
+    elif g:
+        g.pop("nextHandReady", None)
+    table["revision"] += 1
+    if table.get("game"):
+        record_results(table)
+    # Preserve the final result before closing the last human's lobby.
+    if not any(not s.get("bot") for s in members(table)):
+        table["status"] = "closed"
+    table["touched"] = time.time()
+    if table["status"] == "closed":
+        table.setdefault("_closed_at", table["touched"])
+
+
+def job_state(table):
+    g = table.get("game")
+    if table.get("status") != "playing" or not g:
+        return None
+    phase = g["phase"]
+    if phase in ("game_over", "round_complete"):
+        return None
+    turn = g["turn"]
+    automatic = phase == "trick_complete" or bool(table["seats"][turn].get("bot"))
+    if not automatic:
+        return None
+    return (
+        g["id"],
+        g["handNumber"],
+        phase,
+        turn,
+        g["passes"],
+        len(g["completedTricks"]),
+        len(g["trick"]),
+        g["trump"],
+        g["maker"],
+        g["alone"],
+    )
+
+
 def register_euchre_socket(socketio, app):
 
     def schedule_lobby_disconnect(code, token=None):
@@ -467,41 +542,7 @@ def register_euchre_socket(socketio, app):
                 )
 
     def changed(table):
-        humans = [
-            s for s in table["seats"] if s and s.get("token") and not s.get("bot")
-        ]
-        if (
-            table["status"] == "playing"
-            and table["game"]["phase"] != "game_over"
-            and len(humans) <= 1
-            and any(p.get("conceded") for p in table["participants"])
-        ):
-            table["game"].update(
-                phase="game_over",
-                conceded=True,
-                cancelled=True,
-                finishedAt=datetime.now(timezone.utc).isoformat(),
-                message="The game closed because everyone else conceded.",
-            )
-            table.update(status="closed", closedReason="one_player" if humans else "empty")
-        g = table["game"]
-        if g and g["phase"] == "round_complete":
-            ready = g.setdefault("nextHandReady", [False] * 4)
-            humans = [
-                i
-                for i, s in enumerate(table["seats"])
-                if s and s.get("token") and not s.get("bot")
-            ]
-            if humans and all(ready[i] for i in humans):
-                table["game"] = apply_action(g, dict(type="advance"))
-                table["game"].pop("nextHandReady", None)
-        elif g:
-            g.pop("nextHandReady", None)
-        table["revision"] += 1
-        record_results(table) if table["game"] else None
-        # Preserve the final result before closing the last human's lobby.
-        if not any(not s.get("bot") for s in members(table)):
-            table["status"] = "closed"
+        apply_table_transitions(table)
         save(table)
         clear_legacy_idle_timers(table)
         broadcast(table)
@@ -515,46 +556,69 @@ def register_euchre_socket(socketio, app):
 
     def schedule(table):
         code = table["code"]
-        if code in _jobs or table["status"] != "playing":
+        if code in _jobs:
             return
-        g = table["game"]
-        automatic = g["phase"] == "trick_complete" or table["seats"][g["turn"]].get(
-            "bot"
-        )
-        if not automatic or g["phase"] in ("game_over", "round_complete"):
+        expected = job_state(table)
+        if expected is None:
             return
-        revision = table["revision"]
+        phase = table["game"]["phase"]
+        passes = table["game"]["passes"]
+        marker = object()
 
         def run():
-            socketio.sleep(
-                1.8
-                if g["phase"] == "trick_complete"
-                # 0.75s shuffle + 3.6s deal, then the usual bidding pause.
-                else 5.45 if g["phase"] == "bidding1" and g["passes"] == 0 else 1.1
-            )
-            with app.app_context(), _lock:
-                try:
-                    current = get_table(code)
-                except ValueError:
-                    _jobs.pop(code, None)
-                    return
-                if current["revision"] != revision or current["status"] != "playing":
-                    _jobs.pop(code, None)
-                    schedule(current)
-                    return
-                observation = copy.deepcopy(current["game"])
-            # Simulations yield between sampled deals, outside the table lock.
-            # Another table or reconnect can proceed while this bot thinks.
-            action = bot_action(observation, cooperate=lambda: socketio.sleep(0))
-            with app.app_context(), _lock:
-                _jobs.pop(code, None)
-                if current["revision"] == revision and current["status"] == "playing":
-                    current["game"] = apply_action(current["game"], action)
-                    changed(current)
-                else:
-                    schedule(current)
+            reschedule = None
+            try:
+                socketio.sleep(
+                    1.8
+                    if phase == "trick_complete"
+                    # 0.75s shuffle + 3.6s deal, then the usual bidding pause.
+                    else 5.45 if phase == "bidding1" and passes == 0 else 1.1
+                )
+                with app.app_context(), _lock:
+                    try:
+                        current = get_table(code)
+                    except ValueError:
+                        return
+                    if job_state(current) != expected:
+                        reschedule = current
+                        return
+                    observation = copy.deepcopy(current["game"])
+                # Simulations yield between sampled deals, outside the table lock.
+                # Another table or reconnect can proceed while this bot thinks.
+                action = bot_action(observation, cooperate=lambda: socketio.sleep(0))
+                with app.app_context(), _lock:
+                    try:
+                        current = get_table(code)
+                    except ValueError:
+                        return
+                    if job_state(current) == expected:
+                        current["game"] = apply_action(current["game"], action)
+                        if _jobs.get(code) is marker:
+                            _jobs.pop(code, None)
+                        changed(current)
+                    else:
+                        reschedule = current
+            finally:
+                with app.app_context(), _lock:
+                    if _jobs.get(code) is marker:
+                        _jobs.pop(code, None)
+                    if reschedule is not None:
+                        schedule(reschedule)
 
-        _jobs[code] = socketio.start_background_task(run)
+        _jobs[code] = marker
+        try:
+            socketio.start_background_task(run)
+        except Exception:
+            if _jobs.get(code) is marker:
+                _jobs.pop(code, None)
+            raise
+
+    def publish_table(table):
+        clear_legacy_idle_timers(table)
+        broadcast(table)
+        schedule(table)
+
+    app.extensions["euchre_publish_table"] = publish_table
 
     def recover_disconnections(table):
         # Started seats remain owned indefinitely, including after a restart.
@@ -712,27 +776,33 @@ def register_euchre_socket(socketio, app):
                         own = next((m for m in members(table) if m.get("userId") == client["userId"] and not m.get("bot")), None)
                         candidate = own["token"] if own else None
                     s = member_for(table, candidate)
+                    mutated = False
+                    was_connected = False
                     if s is not None:
                         if s.get("userId") and s["userId"] != client["userId"]:
                             raise ValueError(
                                 "Sign in to the account that joined this table."
                             )
                         token = candidate
+                        was_connected = connected(token)
                         _disconnections.pop(token, None)
                         removed = any(
                             p["token"] == token and p.get("removedReason")
                             for p in table["participants"]
                         )
-                        if not removed:
+                        if not removed and s.get("bot"):
                             s["bot"] = False
+                            mutated = True
                         for p in table["participants"]:
                             if (
                                 table["status"] == "playing"
                                 and p["token"] == token
                                 and not p.get("left")
                                 and not p.get("removedReason")
+                                and p.get("conceded")
                             ):
                                 p["conceded"] = False
+                                mutated = True
                     if (
                         s is None
                         and not member_for(table, token)
@@ -761,6 +831,7 @@ def register_euchre_socket(socketio, app):
                             named=bool(client["name"]),
                         )
                         table["unseated"][token] = s
+                        mutated = True
                     previous_code = client.get("code")
                     previous_token = client.get("token")
                     client.update(code=table["code"], token=token)
@@ -768,20 +839,39 @@ def register_euchre_socket(socketio, app):
                     _lobby_departures.pop((table["code"], token), None)
                     if previous_code != table["code"]:
                         schedule_lobby_disconnect(previous_code, previous_token)
+                    old_host = table["host"]
+                    old_captains = [t["captain"] for t in table["teams"]]
                     captains(table)
                     migrate_host(table)
-                    if s is not None:
+                    if (
+                        table["host"] != old_host
+                        or [t["captain"] for t in table["teams"]] != old_captains
+                    ):
+                        mutated = True
+                    if (
+                        s is not None
+                        and offset is not None
+                        and s.get("utcOffsetMinutes") != offset
+                    ):
                         s["utcOffsetMinutes"] = offset
+                        mutated = True
+                    if mutated:
                         changed(table)
                     else:
-                        socketio.emit(
-                            "state",
-                            dict(
-                                lobby=public(table, token), game=game_view(table, token)
-                            ),
-                            to=request.sid,
-                            namespace=NS,
-                        )
+                        if s is not None and not was_connected:
+                            broadcast(table)
+                        else:
+                            socketio.emit(
+                                "state",
+                                dict(
+                                    lobby=public(table, token),
+                                    game=game_view(table, token),
+                                ),
+                                to=request.sid,
+                                namespace=NS,
+                            )
+                        if s is not None:
+                            schedule(table)
                     recover_disconnections(table)
                     return dict(ok=True, code=table["code"], token=token)
                 index = seat_for(table, token)

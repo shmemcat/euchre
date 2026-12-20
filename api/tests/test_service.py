@@ -1,3 +1,4 @@
+import http.client
 import io
 import os
 from pathlib import Path
@@ -192,3 +193,108 @@ def test_remote_protocol_remains_bounded(app, monkeypatch, payload):
     peer = RemoteAccounts("http://accounts.invalid", "euchre-game", "r" * 40)
     with app.test_request_context(), pytest.raises(AccountsUnavailable):
         peer.legacy_user("legacy-client-credential")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        http.client.IncompleteRead(b"partial"),
+        http.client.BadStatusLine("HTTP/1.1"),
+        http.client.RemoteDisconnected("closed"),
+        http.client.HTTPException("malformed"),
+    ],
+    ids=["incomplete_read", "bad_status_line", "remote_disconnected", "http_exception"],
+)
+def test_remote_http_exceptions_surface_as_accounts_unavailable(
+    app, monkeypatch, exc
+):
+    class FailingOpener:
+        def open(self, request, timeout):
+            raise exc
+
+    monkeypatch.setattr(
+        "euchre_server.account_remote.urllib.request.build_opener",
+        lambda *handlers: FailingOpener(),
+    )
+    monkeypatch.setattr("euchre_server.account_remote.time.sleep", lambda _: None)
+    peer = RemoteAccounts("http://accounts.invalid", "euchre-game", "r" * 40)
+    with app.test_request_context(), pytest.raises(AccountsUnavailable):
+        peer.legacy_user("legacy-client-credential")
+
+
+def test_remote_http_exception_returns_503_on_http_and_socket_error(
+    app, accounts, existing_user, monkeypatch
+):
+    sign_in(accounts)
+    sockets = app.extensions["socketio"]
+    signed = sockets.test_client(
+        app, namespace="/euchre", flask_test_client=accounts, auth={"csrf": CSRF}
+    )
+    assert signed.is_connected("/euchre")
+
+    class FailingOpener:
+        def open(self, request, timeout):
+            raise http.client.BadStatusLine("truncated")
+
+    monkeypatch.setattr(
+        "euchre_server.account_remote.urllib.request.build_opener",
+        lambda *handlers: FailingOpener(),
+    )
+    real_peer = RemoteAccounts("http://accounts.invalid", "euchre-game", "r" * 40)
+    original_peer = app.extensions["accounts"]
+    app.extensions["accounts"] = real_peer
+    try:
+        resp = accounts.get("/account/euchre/multiplayer-results")
+        assert resp.status_code == 503
+        assert resp.json["code"] == "ACCOUNTS_UNAVAILABLE"
+
+        reply = signed.emit(
+            "command", {"type": "create"}, namespace="/euchre", callback=True
+        )
+        assert reply["ok"] is False
+        assert reply["code"] == "ACCOUNTS_UNAVAILABLE"
+    finally:
+        app.extensions["accounts"] = original_peer
+        signed.disconnect(namespace="/euchre")
+
+
+def test_remote_read_only_lookups_retry_interrupted_responses(app, monkeypatch):
+    attempts = []
+    valid_payload = (
+        b'{"version":1,"user":{"id":42,"username":"existing_hearts",'
+        b'"profile_icon":"user","email_verified":true}}'
+    )
+
+    class FlakyOpener:
+        def open(self, request, timeout):
+            attempts.append(request.full_url)
+            if len(attempts) == 1:
+                raise http.client.IncompleteRead(b"partial")
+            return io.BytesIO(valid_payload)
+
+    monkeypatch.setattr(
+        "euchre_server.account_remote.urllib.request.build_opener",
+        lambda *handlers: FlakyOpener(),
+    )
+    monkeypatch.setattr("euchre_server.account_remote.time.sleep", lambda _: None)
+    peer = RemoteAccounts("http://accounts.invalid", "euchre-game", "r" * 40)
+    with app.test_request_context():
+        identity = peer.legacy_user("legacy-client-credential")
+    assert identity.id == 42
+    assert len(attempts) == 2
+
+    # Non-interrupted HTTP protocol errors must not retry.
+    bad_attempts = []
+
+    class BadStatusOpener:
+        def open(self, request, timeout):
+            bad_attempts.append(request.full_url)
+            raise http.client.BadStatusLine("HTTP/1.1")
+
+    monkeypatch.setattr(
+        "euchre_server.account_remote.urllib.request.build_opener",
+        lambda *handlers: BadStatusOpener(),
+    )
+    with app.test_request_context(), pytest.raises(AccountsUnavailable):
+        peer.legacy_user("another-credential")
+    assert len(bad_attempts) == 1

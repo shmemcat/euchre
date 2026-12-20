@@ -1,6 +1,7 @@
 """Euchre-owned write exclusion and idempotent account cleanup."""
 
 from contextlib import nullcontext
+import copy
 from datetime import datetime
 from functools import wraps
 import json
@@ -120,8 +121,11 @@ def _receipt(game, user_id, request_id):
 
 def _scrub_euchre(snapshot, user_id):
     tokens = set()
+    seated_human_removed = False
     for index, member in enumerate(snapshot["seats"]):
         if member and member.get("userId") == user_id:
+            if not member.get("bot"):
+                seated_human_removed = True
             if member.get("token"):
                 tokens.add(member["token"])
             snapshot["seats"][index] = (
@@ -148,10 +152,38 @@ def _scrub_euchre(snapshot, user_id):
         snapshot["host"] = None
     if tokens and snapshot.get("game"):
         snapshot["game"]["message"] = "The table was updated."
-    return tokens
+    return tokens, seated_human_removed
 
 
-def _cleanup_euchre(user_id):
+def _finalize_euchre_cleanup(effects):
+    from euchre_server import euchre_multiplayer as mp
+
+    user_id, cleaned_tables, all_tokens = effects
+    socketio = current_app.extensions.get("socketio")
+    identities = current_app.extensions.get("game_socket_identities", {})
+    for sid, client in list(mp._clients.items()):
+        if client.get("userId") == user_id or (
+            client.get("token") and client.get("token") in all_tokens
+        ):
+            mp._clients.pop(sid, None)
+            identities.pop((mp.NS, sid), None)
+            if socketio:
+                socketio.server.disconnect(sid, namespace=mp.NS)
+    publish = current_app.extensions.get("euchre_publish_table")
+    for code, snapshot, tokens in cleaned_tables:
+        for token in tokens:
+            mp._disconnections.pop(token, None)
+            mp.cancel_idle(token)
+            mp._lobby_departures.pop((code, token), None)
+        if snapshot["status"] == "closed":
+            mp._empty_lobbies.pop(code, None)
+        if code in mp._tables or snapshot["status"] == "playing":
+            mp._tables[code] = snapshot
+        if publish:
+            publish(snapshot)
+
+
+def _cleanup_euchre(user_id, *, defer_effects=False):
     from euchre_server.models import (
         EuchreGameResult,
         EuchreTable,
@@ -160,41 +192,39 @@ def _cleanup_euchre(user_id):
     )
     from euchre_server import euchre_multiplayer as mp
 
-    socketio = current_app.extensions.get("socketio")
     codes = set(mp._tables)
     rows = {row.code: row for row in EuchreTable.query}
     codes.update(rows)
+    cleaned_tables = []
+    all_tokens = set()
     for code in codes:
-        snapshot = mp._tables.get(code) or json.loads(rows[code].snapshot)
-        tokens = _scrub_euchre(snapshot, user_id)
+        snapshot = (
+            copy.deepcopy(mp._tables[code])
+            if code in mp._tables
+            else json.loads(rows[code].snapshot)
+        )
+        tokens, seated_human_removed = _scrub_euchre(snapshot, user_id)
         if not tokens:
             continue
+        all_tokens.update(tokens)
         mp.captains(snapshot)
         mp.migrate_host(snapshot)
-        snapshot["revision"] += 1
-        for token in tokens:
-            mp._disconnections.pop(token, None)
-            mp.cancel_idle(token)
-        for sid, client in list(mp._clients.items()):
-            if client.get("userId") == user_id or client.get("token") in tokens:
-                mp._clients.pop(sid, None)
-                if socketio:
-                    socketio.server.disconnect(sid, namespace="/euchre")
+        mp.apply_table_transitions(
+            snapshot, departed_seated_human=seated_human_removed
+        )
         if code in rows:
             rows[code].snapshot = json.dumps(snapshot)
-        if code in mp._tables:
-            mp._tables[code] = snapshot
-    for sid, client in list(mp._clients.items()):
-        if client.get("userId") == user_id:
-            mp._clients.pop(sid, None)
-            if socketio:
-                socketio.server.disconnect(sid, namespace="/euchre")
+            rows[code].updated_at = datetime.utcnow()
+        cleaned_tables.append((code, snapshot, tokens))
     EuchreGameResult.query.filter_by(user_id=user_id).delete(synchronize_session=False)
     EuchreSavedGame.query.filter_by(user_id=user_id).delete(synchronize_session=False)
     EuchreAchievementState.query.filter_by(user_id=user_id).delete(
         synchronize_session=False
     )
-    return True
+    effects = (user_id, cleaned_tables, all_tokens)
+    if not defer_effects:
+        _finalize_euchre_cleanup(effects)
+    return effects
 
 
 def _prime_identity():
@@ -249,12 +279,13 @@ def register_private_game_api(app):
         with game_lock():
             if not is_deleted(user_id):
                 try:
-                    _cleanup_euchre(user_id)
+                    effects = _cleanup_euchre(user_id, defer_effects=True)
                     _receipt("euchre", user_id, request_id)
                     db.session.commit()
                 except (SQLAlchemyError, ValueError, KeyError, TypeError):
                     db.session.rollback()
                     return jsonify(error="Cleanup will retry"), 503
+                _finalize_euchre_cleanup(effects)
             return jsonify(version=1, deleted=True, request_id=request_id)
 
     @blueprint.after_request
