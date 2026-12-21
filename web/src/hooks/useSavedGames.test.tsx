@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { newGame } from "@/game/engine";
 import { useSavedGames } from "./useSavedGames";
@@ -6,6 +6,7 @@ import type { SavedEntry } from "@/lib/savedGame";
 
 const mocks = vi.hoisted(() => ({
    entries: [] as SavedEntry[],
+   command: vi.fn(),
 }));
 
 vi.mock("@/context/AuthContext", () => ({
@@ -23,7 +24,7 @@ vi.mock("@/context/MultiplayerContext", () => ({
    useMultiplayer: () => ({
       lobby: null,
       connected: true,
-      command: vi.fn(),
+      command: mocks.command,
    }),
 }));
 vi.mock("@/lib/account", () => ({
@@ -38,6 +39,8 @@ vi.mock("@/lib/savedGame", () => ({
 
 beforeEach(() => {
    mocks.entries = [];
+   mocks.command.mockReset();
+   mocks.command.mockResolvedValue({ ok: true });
 });
 
 it("uses rotated seat 0 turn and phase checks for multiplayer saved-game status", async () => {
@@ -110,4 +113,75 @@ it("uses rotated seat 0 turn and phase checks for multiplayer saved-game status"
       TRICK_DONE: "Waiting for players",
       FINISHED: "Between games",
    });
+});
+
+it("unwatches the table after conceding a multiplayer game from saved games", async () => {
+   const base = newGame("hard", "Alice");
+   mocks.entries = [
+      {
+         id: "ABCD12",
+         mode: "multiplayer",
+         code: "ABCD12",
+         token: "seat-token",
+         lobby: { status: "playing", seat: 0 },
+         game: { ...base, phase: "playing", turn: 0 },
+      },
+   ];
+   mocks.command.mockImplementation(async (data: { type: string }) => {
+      if (data.type === "leave") mocks.entries = [];
+      return { ok: true };
+   });
+
+   const { result } = renderHook(useSavedGames);
+   await waitFor(() => expect(result.current.games).toHaveLength(1));
+
+   await act(async () => {
+      await result.current.concede("multiplayer:ABCD12");
+   });
+
+   expect(mocks.command.mock.calls).toEqual([
+      [{ type: "watch", code: "ABCD12", token: "seat-token" }],
+      [{ type: "leave", code: "ABCD12" }],
+      [{ type: "unwatch", code: "ABCD12" }],
+   ]);
+   await waitFor(() => expect(result.current.games).toHaveLength(0));
+});
+
+it("still unwatches the table when leave fails during multiplayer concede", async () => {
+   const base = newGame("hard", "Alice");
+   mocks.entries = [
+      {
+         id: "FAIL99",
+         mode: "multiplayer",
+         code: "FAIL99",
+         token: "seat-token",
+         lobby: { status: "playing", seat: 0 },
+         game: { ...base, phase: "playing", turn: 0 },
+      },
+   ];
+   mocks.command.mockImplementation(async (data: { type: string }) => {
+      if (data.type === "leave") throw new Error("Unable to leave table.");
+      if (data.type === "unwatch") throw new Error("Ignored cleanup error.");
+      return { ok: true };
+   });
+
+   const { result } = renderHook(useSavedGames);
+   await waitFor(() => expect(result.current.games).toHaveLength(1));
+
+   let caught: unknown;
+   await act(async () => {
+      try {
+         await result.current.concede("multiplayer:FAIL99");
+      } catch (error) {
+         caught = error;
+      }
+   });
+   expect(caught).toEqual(new Error("Unable to leave table."));
+
+   expect(mocks.command.mock.calls.map(([call]) => call)).toEqual([
+      { type: "watch", code: "FAIL99", token: "seat-token" },
+      { type: "leave", code: "FAIL99" },
+      { type: "unwatch", code: "FAIL99" },
+   ]);
+   expect(result.current.games).toHaveLength(1);
 });

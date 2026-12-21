@@ -180,12 +180,18 @@ export function useSavedGames() {
          if (!entry) return;
          if (entry.mode === "bot") await single.concedeSaved(entry.id);
          else {
-            await multi.command({
-               type: "watch",
-               code: entry.code,
-               token: entry.token,
-            });
-            await multi.command({ type: "leave", code: entry.code });
+            try {
+               await multi.command({
+                  type: "watch",
+                  code: entry.code,
+                  token: entry.token,
+               });
+               await multi.command({ type: "leave", code: entry.code });
+            } finally {
+               await multi
+                  .command({ type: "unwatch", code: entry.code })
+                  .catch(() => {});
+            }
          }
          setLookup((old) => ({
             ...old,

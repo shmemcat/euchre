@@ -157,7 +157,7 @@ def captains(table):
 def migrate_host(table):
     humans = [s for s in members(table) if not s.get("bot")]
     seated = [s for s in table["seats"] if s and s.get("token") and not s.get("bot")]
-    if table["status"] == "playing" and seated:
+    if table["status"] in ("playing", "finished"):
         humans = seated
     if not any(s["token"] == table["host"] for s in humans):
         candidates = [s for s in humans if connected(s["token"])] or humans
@@ -466,8 +466,11 @@ def apply_table_transitions(table, *, departed_seated_human=False):
     if table.get("game"):
         record_results(table)
     # Preserve the final result before closing the last human's lobby.
-    if not any(not s.get("bot") for s in members(table)):
+    if not any(not s.get("bot") for s in members(table)) or (
+        table["status"] == "finished" and not humans
+    ):
         table["status"] = "closed"
+        table["host"] = None
     table["touched"] = time.time()
     if table["status"] == "closed":
         table.setdefault("_closed_at", table["touched"])

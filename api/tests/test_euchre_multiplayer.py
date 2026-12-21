@@ -2180,3 +2180,143 @@ def test_watch_ignores_non_string_and_unhashable_tokens(
     assert res_play["ok"]
     assert res_play["token"] is None
     assert state(spectator)["game"]["spectating"] is True
+
+
+def test_finished_table_host_migration_prefers_seated_humans_over_unseated_visitors(
+    tables,
+):
+    connect, tasks, mp = tables
+    host, visitor, player_b, player_c = connect(), connect(), connect(), connect()
+    code = cmd(host, "create", name="Host")["code"]
+    # Unseated visitor arrives first (lower lobbyJoined than both seated players).
+    visitor_token = cmd(visitor, "watch", code=code)["token"]
+    player_b_token = join(player_b, code, 1, "Player B")
+    player_c_token = join(player_c, code, 2, "Player C")
+    assert cmd(host, "start")["ok"]
+
+    # Finish the game with Player B disconnected and Visitor + Player C connected.
+    player_b.disconnect(namespace=mp.NS)
+    table = mp.get_table(code)
+    _prime_final_trick_complete(table)
+    mp.save(table)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(host, "watch", code=code, token=table["host"])["ok"]
+    tasks.pop(0)()
+    assert table["status"] == "finished"
+
+    # Host leaves: connected seated Player C beats both connected unseated Visitor
+    # (despite lower lobbyJoined) and disconnected seated Player B.
+    assert cmd(host, "leave")["ok"]
+    assert table["status"] == "finished"
+    assert table["host"] == player_c_token
+    assert state(player_c)["lobby"]["isHost"] is True
+    assert state(visitor)["lobby"]["isHost"] is False
+    assert visitor_token in table["unseated"]
+
+    # Player C leaves: disconnected seated Player B still beats connected unseated Visitor.
+    assert cmd(player_c, "leave")["ok"]
+    assert table["status"] == "finished"
+    assert table["host"] == player_b_token
+    assert state(visitor)["lobby"]["isHost"] is False
+
+    # When Player B reconnects, Player B is host and can play again or return to lobby.
+    player_b_reconnected = connect()
+    assert cmd(player_b_reconnected, "watch", code=code, token=player_b_token)["ok"]
+    assert state(player_b_reconnected)["lobby"]["isHost"] is True
+    assert cmd(player_b_reconnected, "play_again")["ok"]
+    assert table["status"] == "playing"
+
+
+def test_finished_table_closes_when_last_seated_human_leaves_or_expires_with_unseated_visitor(
+    tables, accounts, existing_user
+):
+    from euchre_server.models import EuchreGameResult
+    from euchre_server.storage_cleanup import open_table_count
+
+    connect, tasks, mp = tables
+    sign_in(accounts)
+
+    # Case 1: Last seated human leaves a finished table while a connected unseated visitor remains.
+    host1, visitor1 = connect(accounts), connect()
+    code1 = cmd(host1, "create")["code"]
+    assert cmd(visitor1, "watch", code=code1)["ok"]
+    assert cmd(host1, "start")["ok"]
+    table1 = mp.get_table(code1)
+    trick = [
+        dict(seat=0, card="Ah"),
+        dict(seat=1, card="Kh"),
+        dict(seat=2, card="Qh"),
+        dict(seat=3, card="Th"),
+    ]
+    table1["game"].update(
+        phase="trick_complete",
+        turn=0,
+        trump="h",
+        maker=0,
+        alone=False,
+        sittingOut=None,
+        scores=[9, 0],
+        tricks=[5, 0],
+        hands=[[], [], [], []],
+        trick=trick,
+        completedTricks=[dict(plays=copy.deepcopy(trick), winner=0) for _ in range(5)],
+    )
+    mp.save(table1)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(host1, "watch", code=code1, token=table1["host"])["ok"]
+    tasks.pop(0)()
+    assert table1["status"] == "finished"
+
+    visitor1.get_received(mp.NS)
+    assert cmd(host1, "leave")["ok"]
+    assert table1["status"] == "closed"
+    assert table1["host"] is None
+    visitor1_view = state(visitor1)["lobby"]
+    assert visitor1_view["status"] == "closed"
+    assert visitor1_view["isHost"] is False
+    result = EuchreGameResult.query.one()
+    assert result.won and not result.conceded
+
+    # Case 2: Disconnected host expires via close_empty on a finished table with a connected
+    # unseated visitor (lower lobbyJoined) and another seated human, then last seated human expires.
+    host2, visitor2, player_b = connect(), connect(), connect()
+    created2 = cmd(host2, "create", name="Host 2")
+    code2, host2_token = created2["code"], created2["token"]
+    assert cmd(visitor2, "watch", code=code2)["ok"]
+    player_b_token = join(player_b, code2, 1, "Player B")
+    assert cmd(host2, "start")["ok"]
+
+    table2 = mp.get_table(code2)
+    _prime_final_trick_complete(table2)
+    mp.save(table2)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(player_b, "watch", code=code2, token=player_b_token)["ok"]
+    finish_task2 = tasks.pop(0)
+    host2.disconnect(namespace=mp.NS)
+    finish_task2()
+    assert table2["status"] == "finished"
+    assert (code2, host2_token) in mp._lobby_departures
+    assert len(tasks) == 1
+
+    # Host expires -> migrates to seated Player B, NOT the earlier connected unseated visitor.
+    tasks.pop(0)()
+    assert table2["status"] == "finished"
+    assert table2["host"] == player_b_token
+    assert state(player_b)["lobby"]["isHost"] is True
+    assert state(visitor2)["lobby"]["isHost"] is False
+
+    # Player B disconnects and expires -> zero seated humans remain, so finished table closes.
+    player_b.disconnect(namespace=mp.NS)
+    assert (code2, player_b_token) in mp._lobby_departures
+    assert len(tasks) == 1
+    visitor2.get_received(mp.NS)
+    tasks.pop(0)()
+    assert table2["status"] == "closed"
+    assert table2["host"] is None
+    visitor2_view = state(visitor2)["lobby"]
+    assert visitor2_view["status"] == "closed"
+    assert visitor2_view["isHost"] is False
+    assert open_table_count() == 0
