@@ -480,3 +480,142 @@ it("dispatches euchre:saved-games when flush resolves a SaveConflict so /play re
       window.removeEventListener("euchre:saved-games", onSavedGames);
    }
 });
+
+it("does not respawn an externally finished cloud game on /play and reconciles stale selectedId on resume", async () => {
+   const game = newGame("easy", "Alice");
+   const other = newGame("hard", "Alice");
+   const finished: Game = { ...game, phase: "game_over", conceded: true };
+   mocks.load.mockResolvedValueOnce({ game, revision: 1 });
+   mocks.list.mockResolvedValue([]);
+
+   const onSavedGames = vi.fn();
+   window.addEventListener("euchre:saved-games", onSavedGames);
+   try {
+      let currentGameApi: ReturnType<typeof useGame> | null = null;
+      let currentSavedApi: ReturnType<typeof useSavedGames> | null = null;
+      function GameReader() {
+         currentGameApi = useGame();
+         return null;
+      }
+      function PlayList() {
+         currentSavedApi = useSavedGames();
+         return null;
+      }
+      render(
+         <GameProvider>
+            <GameReader />
+            <PlayList />
+         </GameProvider>
+      );
+      await waitFor(() => expect(currentGameApi?.game?.id).toBe(game.id));
+      await waitFor(() => expect(currentSavedApi?.checking).toBe(false));
+      // Authoritative list() returned [] — stale in-memory game must not appear as a zombie card.
+      expect(currentSavedApi?.games).toEqual([]);
+
+      // Attempting to resume a different externally missing game must not overwrite selectedId.
+      mocks.load.mockResolvedValueOnce({ game: null, revision: 0 });
+      await act(async () => {
+         await expect(currentGameApi!.resumeSaved(other.id)).rejects.toThrow(
+            "finished or is no longer available"
+         );
+      });
+      expect(currentGameApi?.game?.id).toBe(game.id);
+      expect(currentGameApi?.game?.phase).not.toBe("game_over");
+      expect(onSavedGames).toHaveBeenCalledTimes(1);
+
+      // Attempting to resume the stale selectedId reconciles GameContext to the finished snapshot.
+      mocks.load.mockResolvedValueOnce({ game: finished, revision: 2 });
+      await act(async () => {
+         await expect(currentGameApi!.resumeSaved(game.id)).rejects.toThrow(
+            "finished or is no longer available"
+         );
+      });
+      expect(currentGameApi?.game?.phase).toBe("game_over");
+      expect(currentGameApi?.game?.conceded).toBe(true);
+      expect(onSavedGames).toHaveBeenCalledTimes(2);
+   } finally {
+      window.removeEventListener("euchre:saved-games", onSavedGames);
+   }
+});
+
+it("reconciles stale selectedId when concedeSaved observes an externally finished snapshot or SaveConflict", async () => {
+   const first = newGame("easy", "Alice");
+   const firstFinished: Game = { ...first, phase: "game_over", conceded: true };
+   const second = newGame("medium", "Alice");
+   const secondFinished: Game = {
+      ...second,
+      phase: "game_over",
+      conceded: true,
+   };
+   const third = newGame("hard", "Alice");
+   const thirdNewer = applyAction(third, legalActions(third)[0]);
+
+   mocks.load.mockResolvedValueOnce({ game: first, revision: 1 });
+   const onSavedGames = vi.fn();
+   window.addEventListener("euchre:saved-games", onSavedGames);
+   try {
+      const { result } = renderHook(useGame, { wrapper: GameProvider });
+      await waitFor(() => expect(result.current.game?.id).toBe(first.id));
+
+      // Case 1: load() already sees game_over for selectedId.
+      mocks.load.mockResolvedValueOnce({ game: firstFinished, revision: 2 });
+      await act(async () => {
+         await result.current.concedeSaved(first.id);
+      });
+      expect(mocks.save).not.toHaveBeenCalled();
+      expect(result.current.game?.phase).toBe("game_over");
+      expect(result.current.game?.conceded).toBe(true);
+      expect(readResults("alice")).toEqual([]);
+      expect(onSavedGames).toHaveBeenCalledTimes(1);
+
+      // Case 2: game finishes on another device between load() and save() (SaveConflict with game_over).
+      mocks.load.mockResolvedValueOnce({ game: second, revision: 1 });
+      await act(async () => {
+         await result.current.resumeSaved(second.id);
+      });
+      expect(result.current.game?.id).toBe(second.id);
+
+      mocks.load.mockResolvedValueOnce({ game: second, revision: 1 });
+      mocks.save.mockRejectedValueOnce(
+         new SaveConflict(
+            { game: secondFinished, revision: 2 },
+            "This game has already finished or was conceded."
+         )
+      );
+      await act(async () => {
+         await result.current.concedeSaved(second.id);
+      });
+      expect(result.current.game?.id).toBe(second.id);
+      expect(result.current.game?.phase).toBe("game_over");
+      expect(result.current.game?.conceded).toBe(true);
+      expect(readResults("alice")).toEqual([]);
+      expect(onSavedGames).toHaveBeenCalledTimes(2);
+
+      // Case 3: another device saved newer in-progress moves between load() and save() (SaveConflict).
+      mocks.load.mockResolvedValueOnce({ game: third, revision: 1 });
+      await act(async () => {
+         await result.current.resumeSaved(third.id);
+      });
+      expect(result.current.game?.id).toBe(third.id);
+
+      mocks.load.mockResolvedValueOnce({ game: third, revision: 1 });
+      mocks.save.mockRejectedValueOnce(
+         new SaveConflict(
+            { game: thirdNewer, revision: 2 },
+            "Another device saved newer progress."
+         )
+      );
+      await act(async () => {
+         await expect(result.current.concedeSaved(third.id)).rejects.toThrow(
+            "newer progress"
+         );
+      });
+      expect(result.current.game?.id).toBe(third.id);
+      expect(result.current.game?.phase).toBe(thirdNewer.phase);
+      expect(result.current.game?.conceded).toBe(false);
+      expect(readResults("alice")).toEqual([]);
+      expect(onSavedGames).toHaveBeenCalledTimes(3);
+   } finally {
+      window.removeEventListener("euchre:saved-games", onSavedGames);
+   }
+});

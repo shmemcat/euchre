@@ -1,20 +1,24 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import { newGame } from "@/game/engine";
+import { newGame, type Game } from "@/game/engine";
 import { useSavedGames } from "./useSavedGames";
 import type { SavedEntry } from "@/lib/savedGame";
 
 const mocks = vi.hoisted(() => ({
+   user: { id: "alice", name: "Alice" } as { id: string; name: string } | null,
+   game: null as Game | null,
+   saved: true,
    entries: [] as SavedEntry[],
    command: vi.fn(),
 }));
 
 vi.mock("@/context/AuthContext", () => ({
-   useAuth: () => ({ user: { id: "alice", name: "Alice" }, loading: false }),
+   useAuth: () => ({ user: mocks.user, loading: false }),
 }));
 vi.mock("@/context/GameContext", () => ({
    useGame: () => ({
-      game: null,
+      game: mocks.game,
+      saved: mocks.saved,
       loading: false,
       resumeSaved: vi.fn(),
       concedeSaved: vi.fn(),
@@ -38,6 +42,9 @@ vi.mock("@/lib/savedGame", () => ({
 }));
 
 beforeEach(() => {
+   mocks.user = { id: "alice", name: "Alice" };
+   mocks.game = null;
+   mocks.saved = true;
    mocks.entries = [];
    mocks.command.mockReset();
    mocks.command.mockResolvedValue({ ok: true });
@@ -184,4 +191,39 @@ it("still unwatches the table when leave fails during multiplayer concede", asyn
       { type: "unwatch", code: "FAIL99" },
    ]);
    expect(result.current.games).toHaveLength(1);
+});
+
+it("does not re-inject a stale saved cloud game omitted by the authoritative server list", async () => {
+   const stale = newGame("medium", "Alice");
+   mocks.game = stale;
+   mocks.saved = true;
+   mocks.entries = [];
+
+   const { result } = renderHook(useSavedGames);
+   await waitFor(() => expect(result.current.checking).toBe(false));
+   expect(result.current.games).toEqual([]);
+});
+
+it("still includes an unsaved in-progress cloud game when not yet returned by the server list", async () => {
+   const unsaved = newGame("hard", "Alice");
+   mocks.game = unsaved;
+   mocks.saved = false;
+   mocks.entries = [];
+
+   const { result } = renderHook(useSavedGames);
+   await waitFor(() => expect(result.current.checking).toBe(false));
+   expect(result.current.games).toHaveLength(1);
+   expect(result.current.games[0].id).toBe(`bot:${unsaved.id}`);
+});
+
+it("includes an in-progress guest game from memory even when not present in storage", async () => {
+   const guest = newGame("easy", "You");
+   mocks.user = null;
+   mocks.game = guest;
+   mocks.saved = true;
+
+   const { result } = renderHook(useSavedGames);
+   await waitFor(() => expect(result.current.checking).toBe(false));
+   expect(result.current.games).toHaveLength(1);
+   expect(result.current.games[0].id).toBe(`bot:${guest.id}`);
 });

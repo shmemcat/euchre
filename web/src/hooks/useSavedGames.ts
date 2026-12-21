@@ -89,6 +89,7 @@ export function useSavedGames() {
          if (
             single.game &&
             single.game.phase !== "game_over" &&
+            (!(user && base) || !single.saved) &&
             !entries.some((e) => e.id === single.game!.id)
          ) {
             const game = single.game;
@@ -116,6 +117,7 @@ export function useSavedGames() {
       loading,
       single.game?.id,
       single.game?.phase,
+      single.saved,
       multi.lobby?.revision,
       attempt,
    ]);

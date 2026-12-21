@@ -166,10 +166,13 @@ export function GameProvider({ children }: { children: ReactNode }) {
             try {
                const snapshot = await client!.load(userId, id);
                if (stopped) return;
-               if (!snapshot.game || snapshot.game.phase === "game_over")
+               if (!snapshot.game || snapshot.game.phase === "game_over") {
+                  if (selectedId === id) accept(snapshot);
+                  window.dispatchEvent(new Event("euchre:saved-games"));
                   throw new Error(
                      "This game has finished or is no longer available."
                   );
+               }
                accept(snapshot);
             } finally {
                reading = false;
@@ -185,13 +188,31 @@ export function GameProvider({ children }: { children: ReactNode }) {
                );
             const snapshot = await client!.load(userId, id);
             if (stopped) return;
-            if (!snapshot.game || snapshot.game.phase === "game_over") return;
+            if (!snapshot.game || snapshot.game.phase === "game_over") {
+               generation += 1;
+               if (selectedId === id) accept(snapshot);
+               window.dispatchEvent(new Event("euchre:saved-games"));
+               return;
+            }
             const finished = concede(snapshot.game);
-            const result = await client!.save(
-               userId,
-               finished,
-               snapshot.revision
-            );
+            let result: SavedGame;
+            try {
+               result = await client!.save(
+                  userId,
+                  finished,
+                  snapshot.revision
+               );
+            } catch (e) {
+               if (stopped) return;
+               if (e instanceof SaveConflict) {
+                  generation += 1;
+                  if (selectedId === id) accept(e.snapshot);
+                  window.dispatchEvent(new Event("euchre:saved-games"));
+                  if (!e.snapshot.game || e.snapshot.game.phase === "game_over")
+                     return;
+               }
+               throw e;
+            }
             if (stopped) return;
             generation += 1;
             recordFinished(finished, userId);
