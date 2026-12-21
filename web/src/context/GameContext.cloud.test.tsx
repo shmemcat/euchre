@@ -1,17 +1,22 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { applyAction, legalActions, newGame, type Game } from "@/game/engine";
 import { GAME_KEY, readResults } from "@/lib/persistence";
 import { GameProvider, useGame } from "./GameContext";
-import { SaveConflict } from "@/lib/savedGame";
+import { SaveConflict, type SavedEntry } from "@/lib/savedGame";
+import { useSavedGames } from "@/hooks/useSavedGames";
 
 const mocks = vi.hoisted(() => ({
    user: { id: "alice", name: "Alice" } as { id: string; name: string } | null,
    load: vi.fn(),
    save: vi.fn(),
+   list: vi.fn(),
 }));
 vi.mock("./AuthContext", () => ({
    useAuth: () => ({ user: mocks.user, loading: false }),
+}));
+vi.mock("./MultiplayerContext", () => ({
+   useMultiplayer: () => ({ lobby: null, connected: true, command: vi.fn() }),
 }));
 vi.mock("@/lib/account", async (original) => ({
    ...(await original<object>()),
@@ -22,11 +27,16 @@ vi.mock("@/lib/leaderboard", () => ({
 }));
 vi.mock("@/lib/savedGame", async (original) => ({
    ...(await original<object>()),
-   createSavedGameClient: () => ({ load: mocks.load, save: mocks.save }),
+   createSavedGameClient: () => ({
+      load: mocks.load,
+      save: mocks.save,
+      list: mocks.list,
+   }),
 }));
 beforeEach(() => {
    mocks.user = { id: "alice", name: "Alice" };
    mocks.load.mockReset().mockResolvedValue({ game: null, revision: 0 });
+   mocks.list.mockReset().mockResolvedValue([]);
    mocks.save
       .mockReset()
       .mockImplementation(
@@ -324,4 +334,149 @@ it("clears legacy guest GAME_KEY when conceding another saved guest game", async
    expect(
       JSON.parse(localStorage.getItem("euchre.guest-games.v1") || "{}")
    ).not.toHaveProperty(first.id);
+});
+
+it("dispatches euchre:saved-games when flush completes so /play removes a conceded solo game", async () => {
+   const game = newGame("easy", "Alice");
+   let serverEntries: SavedEntry[] = [
+      {
+         id: game.id,
+         mode: "bot",
+         difficulty: game.difficulty,
+         hand: game.handNumber,
+         scores: game.scores,
+      },
+   ];
+   let resolveConcedeSave: (value: { game: Game; revision: number }) => void =
+      () => {};
+   mocks.load.mockResolvedValue({ game, revision: 1 });
+   mocks.list.mockImplementation(async () => [...serverEntries]);
+   mocks.save.mockImplementationOnce(
+      (_uid: string, next: Game) =>
+         new Promise((resolve) => {
+            resolveConcedeSave = (value) => {
+               if (next.phase === "game_over") serverEntries = [];
+               resolve(value);
+            };
+         })
+   );
+
+   const onSavedGames = vi.fn();
+   window.addEventListener("euchre:saved-games", onSavedGames);
+   try {
+      let currentGameApi: ReturnType<typeof useGame> | null = null;
+      let currentSavedApi: ReturnType<typeof useSavedGames> | null = null;
+      function GameReader() {
+         currentGameApi = useGame();
+         return null;
+      }
+      function PlayList() {
+         currentSavedApi = useSavedGames();
+         return null;
+      }
+      const view = render(
+         <GameProvider>
+            <GameReader />
+         </GameProvider>
+      );
+      await waitFor(() => expect(currentGameApi?.game?.id).toBe(game.id));
+
+      // Concede from /game/single-play and immediately navigate to /play before PUT commits.
+      act(() => {
+         currentGameApi!.concedeGame();
+         view.rerender(
+            <GameProvider>
+               <GameReader />
+               <PlayList />
+            </GameProvider>
+         );
+      });
+
+      // /play's initial GET /saved-games sees the stale in-progress entry while PUT is still in flight.
+      await waitFor(() => expect(currentSavedApi?.games).toHaveLength(1));
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+      expect(onSavedGames).not.toHaveBeenCalled();
+
+      // When flush() completes the concede PUT, euchre:saved-games fires and /play drops the stale card.
+      await act(async () =>
+         resolveConcedeSave({ game: currentGameApi!.game!, revision: 2 })
+      );
+      await waitFor(() => expect(currentSavedApi?.games).toHaveLength(0));
+      expect(onSavedGames).toHaveBeenCalledTimes(1);
+      expect(mocks.list).toHaveBeenCalledTimes(2);
+   } finally {
+      window.removeEventListener("euchre:saved-games", onSavedGames);
+   }
+});
+
+it("dispatches euchre:saved-games when flush resolves a SaveConflict so /play refreshes", async () => {
+   const game = newGame("easy", "Alice");
+   const finished: Game = { ...game, phase: "game_over", conceded: true };
+   let serverEntries: SavedEntry[] = [
+      {
+         id: game.id,
+         mode: "bot",
+         difficulty: game.difficulty,
+         hand: game.handNumber,
+         scores: game.scores,
+      },
+   ];
+   let rejectConflict: (reason: unknown) => void = () => {};
+   mocks.load.mockResolvedValue({ game, revision: 1 });
+   mocks.list.mockImplementation(async () => [...serverEntries]);
+   mocks.save.mockImplementationOnce(
+      () =>
+         new Promise((_resolve, reject) => {
+            rejectConflict = reject;
+         })
+   );
+
+   const onSavedGames = vi.fn();
+   window.addEventListener("euchre:saved-games", onSavedGames);
+   try {
+      let currentGameApi: ReturnType<typeof useGame> | null = null;
+      let currentSavedApi: ReturnType<typeof useSavedGames> | null = null;
+      function GameReader() {
+         currentGameApi = useGame();
+         return null;
+      }
+      function PlayList() {
+         currentSavedApi = useSavedGames();
+         return null;
+      }
+      const view = render(
+         <GameProvider>
+            <GameReader />
+         </GameProvider>
+      );
+      await waitFor(() => expect(currentGameApi?.game?.id).toBe(game.id));
+
+      act(() => {
+         currentGameApi!.concedeGame();
+         view.rerender(
+            <GameProvider>
+               <GameReader />
+               <PlayList />
+            </GameProvider>
+         );
+      });
+
+      await waitFor(() => expect(currentSavedApi?.games).toHaveLength(1));
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+
+      serverEntries = [];
+      await act(async () =>
+         rejectConflict(
+            new SaveConflict(
+               { game: finished, revision: 2 },
+               "This game has already finished or was conceded."
+            )
+         )
+      );
+      await waitFor(() => expect(currentSavedApi?.games).toHaveLength(0));
+      expect(onSavedGames).toHaveBeenCalledTimes(1);
+      expect(mocks.list).toHaveBeenCalledTimes(2);
+   } finally {
+      window.removeEventListener("euchre:saved-games", onSavedGames);
+   }
 });

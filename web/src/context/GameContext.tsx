@@ -239,6 +239,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
       async function flush() {
          if (stopped || writing || reading || !session.ready) return;
          writing = true;
+         let notifySavedGames = false;
          try {
             while (pending && !stopped) {
                const next = pending;
@@ -262,6 +263,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
                setSaved(!pending);
                setError("");
                recordFinished(next, userId!);
+               notifySavedGames = true;
             }
          } catch (e) {
             if (stopped) return;
@@ -269,6 +271,7 @@ export function GameProvider({ children }: { children: ReactNode }) {
                pending = null;
                generation += 1;
                accept(e.snapshot);
+               notifySavedGames = true;
             } else setSaved(false);
             setError(
                e instanceof Error ? e.message : "Reconnect to save your game."
@@ -276,6 +279,8 @@ export function GameProvider({ children }: { children: ReactNode }) {
          } finally {
             writing = false;
             waiters.splice(0).forEach((resolve) => resolve());
+            if (notifySavedGames && !stopped)
+               window.dispatchEvent(new Event("euchre:saved-games"));
          }
       }
       const refresh = async (initial = false) => {
