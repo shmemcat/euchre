@@ -493,23 +493,42 @@ def job_state(table):
 
 def register_euchre_socket(socketio, app):
 
-    def schedule_lobby_disconnect(code, token=None):
-        if not code or any(c.get("code") == code and c.get("token") == token for c in _clients.values()):
+    def schedule_lobby_disconnect(
+        code,
+        token=None,
+        *,
+        delay=LOBBY_RECONNECT_SECONDS,
+        track_empty=True,
+        table=None,
+    ):
+        if (
+            not code
+            or not token
+            or any(
+                c.get("code") == code and c.get("token") == token
+                for c in _clients.values()
+            )
+        ):
             return
-        try:
-            table = get_table(code)
-        except ValueError:
-            return
-        if table["status"] == "closed" or (table.get("game") and table["game"]["phase"] != "game_over"):
+        if table is None:
+            try:
+                table = get_table(code)
+            except ValueError:
+                return
+        if table["status"] == "closed" or (
+            table.get("game") and table["game"]["phase"] != "game_over"
+        ):
             return
         marker = object()
         membership = (code, token)
         _lobby_departures[membership] = marker
-        if not any(c.get("code") == code for c in _clients.values()):
+        if track_empty and not any(
+            c.get("code") == code and c.get("token") for c in _clients.values()
+        ):
             _empty_lobbies[code] = marker
 
         def close_empty():
-            socketio.sleep(LOBBY_RECONNECT_SECONDS)
+            socketio.sleep(delay)
             with app.app_context(), _lock:
                 if _lobby_departures.get(membership) is not marker:
                     return
@@ -521,11 +540,19 @@ def register_euchre_socket(socketio, app):
                     current = get_table(code)
                 except ValueError:
                     return
-                if current["status"] == "closed" or (current.get("game") and current["game"]["phase"] != "game_over"):
+                if current["status"] == "closed" or (
+                    current.get("game") and current["game"]["phase"] != "game_over"
+                ):
                     return
-                if any(c.get("code") == code and c.get("token") == token for c in _clients.values()):
+                if any(
+                    c.get("code") == code and c.get("token") == token
+                    for c in _clients.values()
+                ):
                     return
-                if last_departure and not any(c.get("code") == code for c in _clients.values()):
+                if last_departure and not any(
+                    c.get("code") == code and c.get("token")
+                    for c in _clients.values()
+                ):
                     current["status"] = "closed"
                     changed(current)
                     return
@@ -536,10 +563,24 @@ def register_euchre_socket(socketio, app):
                     current["unseated"].pop(token, None)
                 captains(current)
                 migrate_host(current)
-                if not any(m.get("token") and not m.get("bot") for m in members(current)):
+                if not any(
+                    m.get("token") and not m.get("bot") for m in members(current)
+                ):
                     current["status"] = "closed"
                 changed(current)
         socketio.start_background_task(close_empty)
+
+    def release_presence(code, token):
+        if not code or not token:
+            return
+        schedule_lobby_disconnect(code, token)
+        if not connected(token):
+            try:
+                previous = get_table(code)
+            except ValueError:
+                return
+            if member_for(previous, token) is not None:
+                broadcast(previous)
 
     def broadcast(table):
         for sid, client in list(_clients.items()):
@@ -648,7 +689,10 @@ def register_euchre_socket(socketio, app):
             session = current_session()
             if session and (
                 not isinstance(auth.get("csrf"), str)
-                or not secrets.compare_digest(session.csrf_token, auth["csrf"])
+                or not secrets.compare_digest(
+                    session.csrf_token.encode("utf-8"),
+                    auth["csrf"].encode("utf-8"),
+                )
             ):
                 return False
         user = session_user()
@@ -706,7 +750,7 @@ def register_euchre_socket(socketio, app):
                     if client.get("code") == code:
                         token = client.get("token")
                         client.update(code=None, token=None)
-                        schedule_lobby_disconnect(code, token)
+                        release_presence(code, token)
                     return dict(ok=True)
                 offset = data.get("utcOffsetMinutes")
                 if offset is not None and (
@@ -719,7 +763,7 @@ def register_euchre_socket(socketio, app):
                     previous_code = client.get("code")
                     previous_token = client.get("token")
                     client.update(code=None, token=None)
-                    schedule_lobby_disconnect(previous_code, previous_token)
+                    release_presence(previous_code, previous_token)
                     name = client["name"] or text(
                         data.get("name", "Host"), "your name", 20
                     )
@@ -790,10 +834,20 @@ def register_euchre_socket(socketio, app):
                 )
                 if kind == "watch":
                     candidate = data.get("token")
-                    if not candidate and client["userId"]:
-                        own = next((m for m in members(table) if m.get("userId") == client["userId"] and not m.get("bot")), None)
-                        candidate = own["token"] if own else None
                     s = member_for(table, candidate)
+                    if s is None and client["userId"]:
+                        own = next(
+                            (
+                                m
+                                for m in members(table)
+                                if m.get("userId") == client["userId"]
+                                and not m.get("bot")
+                            ),
+                            None,
+                        )
+                        if own is not None:
+                            candidate = own["token"]
+                            s = own
                     mutated = False
                     was_connected = False
                     if s is not None:
@@ -853,10 +907,15 @@ def register_euchre_socket(socketio, app):
                     previous_code = client.get("code")
                     previous_token = client.get("token")
                     client.update(code=table["code"], token=token)
-                    _empty_lobbies.pop(table["code"], None)
-                    _lobby_departures.pop((table["code"], token), None)
+                    if token is not None:
+                        _empty_lobbies.pop(table["code"], None)
+                        _lobby_departures.pop((table["code"], token), None)
+                    previous_disconnected = False
                     if previous_code != table["code"]:
+                        release_presence(previous_code, previous_token)
+                    elif previous_token and previous_token != token:
                         schedule_lobby_disconnect(previous_code, previous_token)
+                        previous_disconnected = not connected(previous_token)
                     old_host = table["host"]
                     old_captains = [t["captain"] for t in table["teams"]]
                     captains(table)
@@ -876,7 +935,7 @@ def register_euchre_socket(socketio, app):
                     if mutated:
                         changed(table)
                     else:
-                        if s is not None and not was_connected:
+                        if (s is not None and not was_connected) or previous_disconnected:
                             broadcast(table)
                         else:
                             socketio.emit(
@@ -1128,7 +1187,10 @@ def register_euchre_socket(socketio, app):
                 if _empty_lobbies.get(code) is not marker:
                     return
                 _empty_lobbies.pop(code, None)
-                if any(c.get("code") == code for c in _clients.values()):
+                if any(
+                    c.get("code") == code and c.get("token")
+                    for c in _clients.values()
+                ):
                     return
                 try:
                     current = get_table(code)
@@ -1168,8 +1230,16 @@ def register_euchre_socket(socketio, app):
                         row.snapshot = json.dumps(snapshot)
                         dirty = True
                     else:
-                        schedule_startup_lobby_expiry(
-                            row.code, max(0, LOBBY_RECONNECT_SECONDS - age)
-                        )
+                        delay = max(0, LOBBY_RECONNECT_SECONDS - age)
+                        schedule_startup_lobby_expiry(row.code, delay)
+                        for member in members(snapshot):
+                            if member.get("token") and not member.get("bot"):
+                                schedule_lobby_disconnect(
+                                    row.code,
+                                    member["token"],
+                                    delay=delay,
+                                    track_empty=False,
+                                    table=snapshot,
+                                )
             if dirty:
                 db.session.commit()

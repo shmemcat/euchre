@@ -382,3 +382,51 @@ it.each([0, 1, 2, 3])(
       expect(value.command).not.toHaveBeenCalled();
    }
 );
+
+it("matches an uppercase lobby and sends normalized codes from a lowercase game URL", async () => {
+   const game = {
+      ...newGame("easy", "You"),
+      phase: "round_complete" as const,
+      handNumber: 2,
+   };
+   const command = vi.fn().mockResolvedValue({ ok: true });
+   vi.mocked(useMultiplayer).mockReturnValue({
+      lobby: {
+         code: "ABC234",
+         status: "playing",
+         seat: 0,
+         revision: 5,
+         actionToken: "token-5",
+         isHost: true,
+      } as Lobby,
+      game,
+      connected: true,
+      error: "",
+      resumeCode: "ABC234",
+      command,
+   });
+   render(
+      <MemoryRouter initialEntries={["/game/multi-play/abc234"]}>
+         <Routes>
+            <Route
+               path="/game/multi-play/:code"
+               element={<MultiplayerGame />}
+            />
+            <Route path="/game/lobby/:code" element={<p>Lobby redirect</p>} />
+         </Routes>
+      </MemoryRouter>
+   );
+   expect(screen.queryByText("Lobby redirect")).not.toBeInTheDocument();
+   await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Next Hand" }));
+   });
+   expect(command).toHaveBeenCalledExactlyOnceWith({
+      type: "action",
+      action: { type: "advance" },
+      code: "ABC234",
+      revision: 5,
+      actionToken: "token-5",
+      gameId: game.id,
+      handNumber: 2,
+   });
+});

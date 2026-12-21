@@ -7,7 +7,8 @@ import { PageLayout } from "@/components/ui/PageLayout";
 import GamePage from "./GamePage";
 
 export default function MultiplayerGame() {
-   const { code = "" } = useParams();
+   const { code: rawCode = "" } = useParams();
+   const code = rawCode.trim().toUpperCase();
    const multi = useMultiplayer();
    const navigate = useNavigate();
    const [error, setError] = useState("");

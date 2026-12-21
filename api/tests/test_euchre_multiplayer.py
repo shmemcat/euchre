@@ -1694,3 +1694,243 @@ def test_round_complete_accepts_legacy_exact_revision_and_rejects_stale(tables):
     )["ok"]
     assert table["game"]["phase"] == "bidding1"
     assert table["game"]["handNumber"] == summary["handNumber"] + 1
+
+
+def test_restart_schedules_per_member_expiry_and_spectator_does_not_cancel(
+    app, existing_user, tmp_path, monkeypatch
+):
+    from euchre_server import create_app
+    from euchre_server import euchre_multiplayer as mp
+    from euchre_server.extensions import db
+    from euchre_server.schema import upgrade_schema
+    from flask_socketio import SocketIO
+    from sqlalchemy import text
+    from tests.conftest import CSRF
+
+    config = {
+        **app.config,
+        "SQLALCHEMY_DATABASE_URI": f"sqlite:///{tmp_path / 'restart_members.sqlite'}",
+    }
+    peer = app.extensions["accounts"]
+    first = create_app(config, accounts=peer)
+    with first.app_context():
+        db.session.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY)"))
+        db.session.execute(text("INSERT INTO users (id) VALUES (42)"))
+        db.session.commit()
+        upgrade_schema()
+
+        def open_socket(http=None):
+            http = http or first.test_client()
+            return first.extensions["socketio"].test_client(
+                first, namespace=mp.NS, flask_test_client=http, auth={"csrf": CSRF}
+            )
+
+        # Waiting lobby with host (seat 0), returning guest (seat 1),
+        # absent reserved unseated member (was seat 2), and absent seated member (seat 3).
+        host, returning, reserved_guest, absent_seated = (
+            open_socket(),
+            open_socket(),
+            open_socket(),
+            open_socket(),
+        )
+        created = cmd(host, "create", name="Host")
+        code_wait, host_token = created["code"], created["token"]
+        returning_token = join(returning, code_wait, 1, "Returning")
+        reserved_token = join(reserved_guest, code_wait, 2, "Swapping")
+        assert cmd(reserved_guest, "unseat")["ok"]
+        absent_seated_token = join(absent_seated, code_wait, 3, "Ghost Seat")
+
+        # Finished lobby where nobody returns, only a spectator watches after restart.
+        fin_host, fin_guest = open_socket(), open_socket()
+        fin_created = cmd(fin_host, "create", name="Finished Host")
+        code_fin, fin_host_token = fin_created["code"], fin_created["token"]
+        fin_guest_token = join(fin_guest, code_fin, 1, "Finished Guest")
+        assert cmd(fin_host, "start")["ok"]
+        fin_table = mp.get_table(code_fin)
+        fin_table["game"].update(
+            phase="game_over",
+            scores=[10, 4],
+            finishedAt=datetime.now(timezone.utc).isoformat(),
+        )
+        mp.record_results(fin_table)
+        mp.save(fin_table)
+
+        for s in (host, returning, reserved_guest, absent_seated, fin_host, fin_guest):
+            s.disconnect(namespace=mp.NS)
+
+    mp._tables.clear()
+    mp._clients.clear()
+    mp._empty_lobbies.clear()
+    mp._lobby_departures.clear()
+
+    startup_tasks = []
+    monkeypatch.setattr(
+        SocketIO,
+        "start_background_task",
+        lambda self, fn, *args, **kwargs: startup_tasks.append(fn) or fn,
+    )
+    monkeypatch.setattr(SocketIO, "sleep", lambda self, seconds: None)
+
+    restarted = create_app(config, accounts=peer)
+    with restarted.app_context():
+        assert code_wait in mp._empty_lobbies
+        assert code_fin in mp._empty_lobbies
+        for key in (
+            (code_wait, host_token),
+            (code_wait, returning_token),
+            (code_wait, reserved_token),
+            (code_wait, absent_seated_token),
+            (code_fin, fin_host_token),
+            (code_fin, fin_guest_token),
+        ):
+            assert key in mp._lobby_departures
+
+        def open_restarted():
+            return restarted.extensions["socketio"].test_client(
+                restarted,
+                namespace=mp.NS,
+                flask_test_client=restarted.test_client(),
+                auth={"csrf": CSRF},
+            )
+
+        # Spectator watching a finished lobby must not cancel its empty-lobby expiry.
+        spectator = open_restarted()
+        assert cmd(spectator, "watch", code=code_fin)["ok"]
+        assert code_fin in mp._empty_lobbies
+        spectator.get_received(mp.NS)
+
+        # Only the non-host returning player reconnects to the waiting lobby.
+        returning2 = open_restarted()
+        assert cmd(returning2, "watch", code=code_wait, token=returning_token)["ok"]
+        assert code_wait not in mp._empty_lobbies
+        assert (code_wait, returning_token) not in mp._lobby_departures
+        assert (code_wait, host_token) in mp._lobby_departures
+        assert (code_wait, reserved_token) in mp._lobby_departures
+        assert (code_wait, absent_seated_token) in mp._lobby_departures
+        assert not cmd(returning2, "start")["ok"]
+
+        for task in list(startup_tasks):
+            task()
+
+        # Absent host, absent reserved unseated player, and absent seated player are all cleared.
+        waited = mp.get_table(code_wait)
+        assert waited["status"] == "waiting"
+        assert waited["host"] == returning_token
+        assert waited["seats"][0] is None
+        assert waited["seats"][1]["token"] == returning_token
+        assert waited["seats"][3] is None
+        assert waited["unseated"] == {}
+        assert state(returning2)["lobby"]["isHost"] is True
+        assert cmd(returning2, "start")["ok"]
+
+        # Finished lobby with only a spectator closes cleanly once the grace window elapses.
+        assert mp.get_table(code_fin)["status"] == "closed"
+        assert state(spectator)["lobby"]["status"] == "closed"
+
+        returning2.disconnect(namespace=mp.NS)
+        spectator.disconnect(namespace=mp.NS)
+
+
+def test_signed_in_watch_with_stale_token_reclaims_membership_without_duplicates(
+    tables, accounts, existing_user
+):
+    from euchre_server import app
+    from tests.conftest import add_profile
+
+    connect, tasks, mp = tables
+    add_profile(app, 43, "other_player")
+    sign_in(accounts)
+    other_http = app.test_client()
+    sign_in(other_http, "other_player")
+
+    host = connect(accounts)
+    created = cmd(host, "create")
+    code, current_token = created["code"], created["token"]
+
+    # Second device/tab with a stale token in localStorage reclaims existing waiting seat.
+    second_device = connect(accounts)
+    watched = cmd(second_device, "watch", code=code, token="stale-old-token")
+    assert watched["ok"]
+    assert watched["token"] == current_token
+    view = state(second_device)["lobby"]
+    assert view["seat"] == 0
+    assert view["unseated"] == []
+    assert cmd(second_device, "join", seat=2)["ok"]
+    assert mp.get_table(code)["seats"][2]["token"] == current_token
+
+    # Another signed-in user supplying the real token is still rejected.
+    hijacker = connect(other_http)
+    rejected = cmd(hijacker, "watch", code=code, token=current_token)
+    assert not rejected["ok"]
+    assert "Sign in to the account" in rejected["error"]
+
+    # During an active game, a stale token still reclaims the player's seat instead of spectating.
+    assert cmd(second_device, "start")["ok"]
+    reconnected = connect(accounts)
+    reclaimed = cmd(reconnected, "watch", code=code, token="stale-old-token")
+    assert reclaimed["ok"]
+    assert reclaimed["token"] == current_token
+    play_view = state(reconnected)
+    assert play_view["lobby"]["seat"] == 2
+    assert play_view["game"]["spectating"] is False
+    assert any(card is not None for card in play_view["game"]["hands"][0])
+
+
+def test_unwatch_and_table_switch_broadcast_presence_to_remaining_players(tables):
+    connect, tasks, mp = tables
+    host, guest = connect(), connect()
+    code1 = cmd(host, "create", name="Host")["code"]
+    guest_token = join(guest, code1, 1, "Guest")
+    host.get_received(mp.NS)
+
+    # unwatch immediately shows guest disconnected to remaining lobby members.
+    assert cmd(guest, "unwatch", code=code1)["ok"]
+    assert state(host)["lobby"]["seats"][1]["connected"] is False
+
+    # Reconnecting brings presence back; switching tables via create broadcasts disconnect.
+    assert cmd(guest, "watch", code=code1, token=guest_token)["ok"]
+    assert state(host)["lobby"]["seats"][1]["connected"] is True
+    host.get_received(mp.NS)
+    code2 = cmd(guest, "create", name="Other Table")["code"]
+    assert state(host)["lobby"]["seats"][1]["connected"] is False
+
+    # Switching tables via watch also broadcasts disconnect to the previous table.
+    assert cmd(guest, "watch", code=code1, token=guest_token)["ok"]
+    assert state(host)["lobby"]["seats"][1]["connected"] is True
+    host.get_received(mp.NS)
+    assert cmd(guest, "watch", code=code2)["ok"]
+    assert state(host)["lobby"]["seats"][1]["connected"] is False
+
+    # Multi-tab: unwatching one tab while another tab remains connected stays connected.
+    guest_tab2 = connect()
+    assert cmd(guest, "watch", code=code1, token=guest_token)["ok"]
+    assert cmd(guest_tab2, "watch", code=code1, token=guest_token)["ok"]
+    host.get_received(mp.NS)
+    assert cmd(guest_tab2, "unwatch", code=code1)["ok"]
+    assert host.get_received(mp.NS) == []
+
+
+def test_non_ascii_csrf_and_service_tokens_reject_without_type_error(
+    accounts, existing_user
+):
+    from euchre_server import app, socketio
+    from euchre_server import euchre_multiplayer as mp
+
+    sign_in(accounts)
+    client = socketio.test_client(
+        app,
+        namespace=mp.NS,
+        flask_test_client=accounts,
+        auth={"csrf": "caf\u00e9"},
+    )
+    assert not client.is_connected(mp.NS)
+
+    response = accounts.post(
+        "/_internal/games/v1/euchre/delete-user",
+        headers={
+            "X-Cards-Service": "accounts",
+            "Authorization": "Bearer caf\u00e9",
+        },
+        json={"user_id": 42, "request_id": "0" * 32},
+    )
+    assert response.status_code == 401

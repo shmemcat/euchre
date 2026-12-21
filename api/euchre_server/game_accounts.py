@@ -259,7 +259,9 @@ def register_private_game_api(app):
             request.headers.get("X-Cards-Service") != "accounts"
             or len(token) > 1024
             or not token.startswith("Bearer ")
-            or not secrets.compare_digest(token[7:], expected)
+            or not secrets.compare_digest(
+                token[7:].encode("utf-8"), expected.encode("utf-8")
+            )
         ):
             return jsonify(error="Unauthorized"), 401
         from euchre_server.account_http import body

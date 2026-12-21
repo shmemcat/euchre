@@ -261,3 +261,111 @@ it("reconnects using the URL route code from :games and prunes closed tables", a
    expect(remaining).not.toHaveProperty("SECOND");
    expect(remaining).toHaveProperty("FIRST");
 });
+
+it("preserves an explicit watch token over stale localStorage and normalizes lowercase unwatch", async () => {
+   localStorage.setItem(
+      "euchre.multiplayer.v1:guest:games",
+      JSON.stringify({
+         ABC234: { code: "ABC234", token: "stale-local-token" },
+      })
+   );
+   function WatchProbe() {
+      const multi = useMultiplayer();
+      return (
+         <>
+            <span>{multi.lobby ? `Lobby:${multi.lobby.code}` : "NoLobby"}</span>
+            <button
+               onClick={() =>
+                  void multi.command({
+                     type: "watch",
+                     code: "abc234",
+                     token: "fresh-saved-token",
+                  })
+               }
+            >
+               WatchExplicit
+            </button>
+            <button
+               onClick={() =>
+                  void multi.command({
+                     type: "watch",
+                     code: "abc234",
+                  })
+               }
+            >
+               WatchStored
+            </button>
+            <button
+               onClick={() =>
+                  void multi.command({ type: "unwatch", code: "abc234" })
+               }
+            >
+               UnwatchLower
+            </button>
+         </>
+      );
+   }
+   render(
+      <MultiplayerProvider>
+         <WatchProbe />
+      </MultiplayerProvider>
+   );
+   act(() => clients[0].ready());
+   clients[0].emit.mockImplementation(
+      (_event: string, data: any, callback: (...args: any[]) => void) =>
+         callback(
+            null,
+            data.type === "watch"
+               ? { ok: true, code: "ABC234", token: data.token }
+               : { ok: true }
+         )
+   );
+
+   fireEvent.click(screen.getByRole("button", { name: "WatchExplicit" }));
+   await waitFor(() =>
+      expect(clients[0].emit).toHaveBeenCalledWith(
+         "command",
+         expect.objectContaining({
+            type: "watch",
+            code: "ABC234",
+            token: "fresh-saved-token",
+         }),
+         expect.any(Function)
+      )
+   );
+
+   // Omitting token still falls back to stored membership (now updated to fresh-saved-token).
+   fireEvent.click(screen.getByRole("button", { name: "WatchStored" }));
+   await waitFor(() =>
+      expect(clients[0].emit).toHaveBeenLastCalledWith(
+         "command",
+         expect.objectContaining({
+            type: "watch",
+            code: "ABC234",
+            token: "fresh-saved-token",
+         }),
+         expect.any(Function)
+      )
+   );
+
+   act(() =>
+      clients[0].handlers.state({
+         lobby: { code: "ABC234", status: "waiting" },
+         game: null,
+      })
+   );
+   expect(screen.getByText("Lobby:ABC234")).toBeInTheDocument();
+
+   fireEvent.click(screen.getByRole("button", { name: "UnwatchLower" }));
+   await waitFor(() =>
+      expect(screen.getByText("NoLobby")).toBeInTheDocument()
+   );
+   expect(clients[0].emit).toHaveBeenLastCalledWith(
+      "command",
+      expect.objectContaining({
+         type: "unwatch",
+         code: "ABC234",
+      }),
+      expect.any(Function)
+   );
+});

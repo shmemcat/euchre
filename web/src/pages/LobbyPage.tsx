@@ -190,7 +190,7 @@ function TeamName({
 
 export default function LobbyPage() {
    const { code: rawCode = "" } = useParams();
-   const code = rawCode.toUpperCase();
+   const code = rawCode.trim().toUpperCase();
    const multi = useMultiplayer();
    const { play } = useSound();
    const { user } = useAuth();

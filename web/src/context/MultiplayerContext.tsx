@@ -90,16 +90,28 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
          throw new Error(
             "Connecting to the table. Please try again in a moment."
          );
+      const normalizedCode =
+         typeof data.code === "string"
+            ? data.code.trim().toUpperCase()
+            : undefined;
       const known = readStorage<
          Record<string, { code: string; token: string }>
       >(storageKey.current + ":games", {});
-      const membership = data.code
-         ? known[data.code] ??
-           (active.current?.code === data.code ? active.current : null)
+      const membership = normalizedCode
+         ? known[normalizedCode] ??
+           (active.current?.code === normalizedCode ? active.current : null)
          : active.current;
       const request =
-         data.type === "watch" && membership && membership.code === data.code
-            ? { ...data, token: membership.token }
+         data.type === "watch" &&
+         membership &&
+         membership.code === normalizedCode
+            ? {
+                 ...data,
+                 code: normalizedCode,
+                 token: data.token ?? membership.token,
+              }
+            : normalizedCode !== undefined
+            ? { ...data, code: normalizedCode }
             : data;
       const reply = await new Promise<Reply>((resolve, reject) => {
          current
@@ -132,14 +144,17 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
          setResumeCode(reply.code);
       }
       if (data.type === "leave" || data.type === "close") {
-         const departed = data.code ?? active.current?.code;
+         const departed = normalizedCode || active.current?.code;
          if (departed) delete known[departed];
          writeStorage(storageKey.current + ":games", known);
          removeStorage(storageKey.current);
          active.current = null;
          setResumeCode(null);
       }
-      if (data.type === "unwatch" && active.current?.code === data.code) {
+      if (
+         data.type === "unwatch" &&
+         active.current?.code === normalizedCode
+      ) {
          setLobby(null);
          setGame(null);
       }
