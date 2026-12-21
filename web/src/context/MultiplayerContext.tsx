@@ -77,6 +77,7 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
    const key = `euchre.multiplayer.v1:${user?.id ?? "guest"}`;
    const socket = useRef<Socket | null>(null);
    const active = useRef<{ code: string; token: string } | null>(null);
+   const currentLobbyCode = useRef<string | null>(null);
    const storageKey = useRef(key);
    const [lobby, setLobby] = useState<Lobby | null>(null);
    const [game, setGame] = useState<Game | null>(null);
@@ -153,8 +154,12 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
       }
       if (
          data.type === "unwatch" &&
-         active.current?.code === normalizedCode
+         (!normalizedCode ||
+            currentLobbyCode.current === normalizedCode ||
+            (!currentLobbyCode.current &&
+               active.current?.code === normalizedCode))
       ) {
+         currentLobbyCode.current = null;
          setLobby(null);
          setGame(null);
       }
@@ -180,6 +185,7 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
             [active.current.code]: active.current,
          });
       }
+      currentLobbyCode.current = null;
       setLobby(null);
       setGame(null);
       const client = io("/euchre", {
@@ -281,6 +287,8 @@ export function MultiplayerProvider({ children }: { children: ReactNode }) {
       );
       client.on("state", (state: { lobby: Lobby; game: Game | null }) => {
          if (socket.current !== client) return;
+         currentLobbyCode.current =
+            state.lobby?.code?.trim().toUpperCase() ?? null;
          setLobby(state.lobby);
          setGame(state.game);
          if (state.lobby.status === "closed") pruneCode(state.lobby.code);

@@ -369,3 +369,122 @@ it("preserves an explicit watch token over stale localStorage and normalizes low
       expect.any(Function)
    );
 });
+
+it("clears lobby and game on unwatch while spectating or after leaving without clobbering a newer table", async () => {
+   function SpectateProbe() {
+      const multi = useMultiplayer();
+      return (
+         <>
+            <span>{multi.lobby ? `Lobby:${multi.lobby.code}` : "NoLobby"}</span>
+            <span>{multi.game ? "HasGame" : "NoGame"}</span>
+            <button
+               onClick={() =>
+                  void multi.command({ type: "watch", code: "SPEC22" })
+               }
+            >
+               WatchSpectate
+            </button>
+            <button
+               onClick={() =>
+                  void multi.command({ type: "unwatch", code: "spec22" })
+               }
+            >
+               UnwatchSpectate
+            </button>
+            <button
+               onClick={() =>
+                  void multi.command({ type: "leave", code: "OWN111" })
+               }
+            >
+               LeaveOwn
+            </button>
+            <button
+               onClick={() =>
+                  void multi.command({ type: "unwatch", code: "OWN111" })
+               }
+            >
+               UnwatchOwn
+            </button>
+         </>
+      );
+   }
+   localStorage.setItem(
+      "euchre.multiplayer.v1:guest",
+      JSON.stringify({ code: "OWN111", token: "own-token" })
+   );
+   window.history.replaceState(null, "", "/game/multi-play/SPEC22");
+   render(
+      <MultiplayerProvider>
+         <SpectateProbe />
+      </MultiplayerProvider>
+   );
+   act(() => clients[0].ready());
+   clients[0].emit.mockImplementation(
+      (_event: string, data: any, callback: (...args: any[]) => void) =>
+         callback(
+            null,
+            data.type === "watch"
+               ? { ok: true, code: data.code, token: null }
+               : { ok: true }
+         )
+   );
+
+   // Spectating receives token: null so active.current remains OWN111 (not SPEC22).
+   fireEvent.click(screen.getByRole("button", { name: "WatchSpectate" }));
+   await waitFor(() =>
+      expect(clients[0].emit).toHaveBeenCalledWith(
+         "command",
+         expect.objectContaining({ type: "watch", code: "SPEC22" }),
+         expect.any(Function)
+      )
+   );
+   act(() =>
+      clients[0].handlers.state({
+         lobby: { code: "SPEC22", status: "playing" },
+         game: { phase: "playing", spectating: true },
+      })
+   );
+   expect(screen.getByText("Lobby:SPEC22")).toBeInTheDocument();
+   expect(screen.getByText("HasGame")).toBeInTheDocument();
+
+   // A late unwatch for the previous table OWN111 must not clear SPEC22's displayed state.
+   fireEvent.click(screen.getByRole("button", { name: "UnwatchOwn" }));
+   await waitFor(() =>
+      expect(clients[0].emit).toHaveBeenLastCalledWith(
+         "command",
+         expect.objectContaining({ type: "unwatch", code: "OWN111" }),
+         expect.any(Function)
+      )
+   );
+   expect(screen.getByText("Lobby:SPEC22")).toBeInTheDocument();
+   expect(screen.getByText("HasGame")).toBeInTheDocument();
+
+   // Stopping spectating clears both lobby and game even though active.current was not SPEC22.
+   fireEvent.click(screen.getByRole("button", { name: "UnwatchSpectate" }));
+   await waitFor(() =>
+      expect(screen.getByText("NoLobby")).toBeInTheDocument()
+   );
+   expect(screen.getByText("NoGame")).toBeInTheDocument();
+
+   // After leaving a table (which clears active.current), unwatch still clears cached lobby/game.
+   act(() =>
+      clients[0].handlers.state({
+         lobby: { code: "OWN111", status: "finished" },
+         game: { phase: "game_over" },
+      })
+   );
+   expect(screen.getByText("Lobby:OWN111")).toBeInTheDocument();
+   fireEvent.click(screen.getByRole("button", { name: "LeaveOwn" }));
+   await waitFor(() =>
+      expect(clients[0].emit).toHaveBeenLastCalledWith(
+         "command",
+         expect.objectContaining({ type: "leave", code: "OWN111" }),
+         expect.any(Function)
+      )
+   );
+   fireEvent.click(screen.getByRole("button", { name: "UnwatchOwn" }));
+   await waitFor(() =>
+      expect(screen.getByText("NoLobby")).toBeInTheDocument()
+   );
+   expect(screen.getByText("NoGame")).toBeInTheDocument();
+});

@@ -100,21 +100,27 @@ def text(value, label, maximum):
 
 
 def connected(token):
-    return any(c.get("token") == token for c in _clients.values())
+    return isinstance(token, str) and any(
+        c.get("token") == token for c in _clients.values()
+    )
 
 
 def seat_for(table, token):
+    if not isinstance(token, str) or not token:
+        return None
     return next(
         (
             i
             for i, s in enumerate(table["seats"])
-            if s and token and s.get("token") == token
+            if s and s.get("token") == token
         ),
         None,
     )
 
 
 def member_for(table, token):
+    if not isinstance(token, str) or not token:
+        return None
     index = seat_for(table, token)
     return (
         table["seats"][index]
@@ -154,9 +160,10 @@ def migrate_host(table):
     if table["status"] == "playing" and seated:
         humans = seated
     if not any(s["token"] == table["host"] for s in humans):
+        candidates = [s for s in humans if connected(s["token"])] or humans
         table["host"] = (
-            min(humans, key=lambda s: s.get("lobbyJoined", s["joined"]))["token"]
-            if humans
+            min(candidates, key=lambda s: s.get("lobbyJoined", s["joined"]))["token"]
+            if candidates
             else None
         )
 
@@ -595,12 +602,39 @@ def register_euchre_socket(socketio, app):
                     namespace=NS,
                 )
 
+    def clear_lobby_disconnects(code):
+        _empty_lobbies.pop(code, None)
+        for membership in [key for key in _lobby_departures if key[0] == code]:
+            _lobby_departures.pop(membership, None)
+
+    def schedule_finished_disconnects(table):
+        if table["status"] != "finished":
+            return
+        code = table["code"]
+        for member in members(table):
+            member_token = member.get("token")
+            if (
+                member_token
+                and not member.get("bot")
+                and not connected(member_token)
+                and (code, member_token) not in _lobby_departures
+            ):
+                schedule_lobby_disconnect(
+                    code,
+                    member_token,
+                    track_empty=True,
+                    table=table,
+                )
+
     def changed(table):
         apply_table_transitions(table)
         save(table)
         clear_legacy_idle_timers(table)
+        if table["status"] in ("playing", "closed"):
+            clear_lobby_disconnects(table["code"])
         broadcast(table)
         schedule(table)
+        schedule_finished_disconnects(table)
 
     def clear_legacy_idle_timers(table):
         # Restored or re-registered tables must not retain old kick jobs.
@@ -834,6 +868,8 @@ def register_euchre_socket(socketio, app):
                 )
                 if kind == "watch":
                     candidate = data.get("token")
+                    if not isinstance(candidate, str):
+                        candidate = None
                     s = member_for(table, candidate)
                     if s is None and client["userId"]:
                         own = next(
@@ -1127,7 +1163,20 @@ def register_euchre_socket(socketio, app):
                             s.get("bot")
                             or (s.get("token") and not connected(s["token"]))
                         ):
+                            if s.get("token"):
+                                _lobby_departures.pop(
+                                    (table["code"], s["token"]), None
+                                )
                             table["seats"][i] = None
+                    for disconnected_token in [
+                        tok
+                        for tok in table.get("unseated", {})
+                        if not connected(tok)
+                    ]:
+                        table["unseated"].pop(disconnected_token, None)
+                        _lobby_departures.pop(
+                            (table["code"], disconnected_token), None
+                        )
                     captains(table)
                     migrate_host(table)
                 elif kind == "play_again":

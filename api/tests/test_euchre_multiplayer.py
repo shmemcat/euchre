@@ -1934,3 +1934,249 @@ def test_non_ascii_csrf_and_service_tokens_reject_without_type_error(
         json={"user_id": 42, "request_id": "0" * 32},
     )
     assert response.status_code == 401
+
+
+def _prime_final_trick_complete(table):
+    """Put a playing table into the 5th trick_complete pause that ends the match."""
+    trick = [
+        dict(seat=0, card=dict(suit="hearts", rank="A")),
+        dict(seat=1, card=dict(suit="hearts", rank="K")),
+        dict(seat=2, card=dict(suit="hearts", rank="Q")),
+        dict(seat=3, card=dict(suit="hearts", rank="10")),
+    ]
+    table["game"].update(
+        phase="trick_complete",
+        turn=0,
+        trump="hearts",
+        maker=0,
+        alone=False,
+        sittingOut=None,
+        scores=[9, 0],
+        tricks=[5, 0],
+        hands=[[], [], [], []],
+        trick=trick,
+        completedTricks=[dict(plays=copy.deepcopy(trick), winner=0) for _ in range(5)],
+    )
+
+
+def test_game_finish_schedules_disconnect_expiry_and_migrates_host(tables):
+    from euchre_server.storage_cleanup import open_table_count
+
+    connect, tasks, mp = tables
+    host, guest = connect(), connect()
+    created = cmd(host, "create", name="Host")
+    code, host_token = created["code"], created["token"]
+    guest_token = join(guest, code, 1, "Guest")
+    assert cmd(host, "start")["ok"]
+
+    table = mp.get_table(code)
+    _prime_final_trick_complete(table)
+    mp.save(table)
+    mp._jobs.clear()
+    tasks.clear()
+    # Arm the automatic trick_complete task, then host disconnects before it completes.
+    assert cmd(guest, "watch", code=code, token=guest_token)["ok"]
+    assert len(tasks) == 1
+    finish_task = tasks.pop(0)
+    host.disconnect(namespace=mp.NS)
+    assert (code, host_token) not in mp._lobby_departures
+    assert not tasks
+
+    guest.get_received(mp.NS)
+    finish_task()
+
+    assert table["status"] == "finished"
+    assert (code, host_token) in mp._lobby_departures
+    assert code not in mp._empty_lobbies
+    assert len(tasks) == 1
+    # Before host expires, guest is still waiting for host.
+    assert state(guest)["lobby"]["isHost"] is False
+    assert not cmd(guest, "rematch")["ok"]
+
+    # Once host's disconnect timer fires, host expires and migrates to guest.
+    tasks.pop(0)()
+    assert table["status"] == "finished"
+    assert table["seats"][0] is None
+    assert table["host"] == guest_token
+    assert state(guest)["lobby"]["isHost"] is True
+    assert cmd(guest, "rematch")["ok"]
+    assert table["status"] == "waiting"
+    assert cmd(guest, "leave")["ok"]
+    assert table["status"] == "closed"
+    assert open_table_count() == 0
+
+
+def test_game_finish_with_all_members_disconnected_or_remaining_leaving_closes_table(
+    tables,
+):
+    from euchre_server.storage_cleanup import open_table_count
+
+    connect, tasks, mp = tables
+
+    # Case 1: All players disconnect before the final trick_complete finishes;
+    # even a spectator watching must not keep the finished table open.
+    host1, guest1, spectator = connect(), connect(), connect()
+    created1 = cmd(host1, "create", name="Host 1")
+    code1, host1_token = created1["code"], created1["token"]
+    guest1_token = join(guest1, code1, 1, "Guest 1")
+    assert cmd(host1, "start")["ok"]
+    assert cmd(spectator, "watch", code=code1)["ok"]
+
+    table1 = mp.get_table(code1)
+    _prime_final_trick_complete(table1)
+    mp.save(table1)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(guest1, "watch", code=code1, token=guest1_token)["ok"]
+    finish_task1 = tasks.pop(0)
+    host1.disconnect(namespace=mp.NS)
+    guest1.disconnect(namespace=mp.NS)
+    assert not tasks
+
+    spectator.get_received(mp.NS)
+    finish_task1()
+
+    assert table1["status"] == "finished"
+    assert (code1, host1_token) in mp._lobby_departures
+    assert (code1, guest1_token) in mp._lobby_departures
+    assert code1 in mp._empty_lobbies
+    assert len(tasks) == 2
+
+    for task in list(tasks):
+        task()
+    assert table1["status"] == "closed"
+    assert state(spectator)["lobby"]["status"] == "closed"
+
+    # Case 2: Host disconnected before finish, guest clicks Leave Lobby before host expires;
+    # host's scheduled timer still closes the finished table instead of leaking it.
+    host2, guest2 = connect(), connect()
+    created2 = cmd(host2, "create", name="Host 2")
+    code2, host2_token = created2["code"], created2["token"]
+    guest2_token = join(guest2, code2, 1, "Guest 2")
+    assert cmd(host2, "start")["ok"]
+
+    table2 = mp.get_table(code2)
+    _prime_final_trick_complete(table2)
+    mp.save(table2)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(guest2, "watch", code=code2, token=guest2_token)["ok"]
+    finish_task2 = tasks.pop(0)
+    host2.disconnect(namespace=mp.NS)
+    finish_task2()
+    assert len(tasks) == 1
+    host2_expiry = tasks.pop(0)
+
+    assert cmd(guest2, "leave")["ok"]
+    assert table2["status"] == "finished"
+    # Leaving must not reset host2's already-scheduled timer.
+    assert not tasks
+    host2_expiry()
+    assert table2["status"] == "closed"
+    assert open_table_count() == 0
+
+
+def test_rematch_prunes_disconnected_unseated_members_and_host_migrates_to_connected(
+    tables,
+):
+    from euchre_server.storage_cleanup import open_table_count
+
+    connect, tasks, mp = tables
+    host, visitor, connected_visitor, player_c = (
+        connect(),
+        connect(),
+        connect(),
+        connect(),
+    )
+    code = cmd(host, "create", name="Host")["code"]
+    # Disconnected visitor arrives before Player C (lower lobbyJoined).
+    visitor_token = cmd(visitor, "watch", code=code)["token"]
+    connected_visitor_token = cmd(connected_visitor, "watch", code=code)["token"]
+    player_c_token = join(player_c, code, 1, "Player C")
+    assert cmd(host, "start")["ok"]
+
+    # Visitor disconnects during active play (no timer scheduled yet).
+    visitor.disconnect(namespace=mp.NS)
+    table = mp.get_table(code)
+    _prime_final_trick_complete(table)
+    mp.save(table)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(host, "watch", code=code, token=table["host"])["ok"]
+    tasks.pop(0)()
+    assert table["status"] == "finished"
+    assert (code, visitor_token) in mp._lobby_departures
+
+    # Back to Lobby ("rematch") prunes disconnected unseated visitors while keeping connected ones.
+    assert cmd(host, "rematch")["ok"]
+    assert table["status"] == "waiting"
+    assert visitor_token not in table["unseated"]
+    assert (code, visitor_token) not in mp._lobby_departures
+    assert connected_visitor_token in table["unseated"]
+
+    # When connected_visitor leaves too and host leaves, Player C becomes host and can start or close.
+    assert cmd(connected_visitor, "leave")["ok"]
+    assert cmd(host, "leave")["ok"]
+    assert table["host"] == player_c_token
+    assert state(player_c)["lobby"]["isHost"] is True
+    assert cmd(player_c, "leave")["ok"]
+    assert table["status"] == "closed"
+    assert open_table_count() == 0
+
+
+def test_host_leaving_finished_table_prefers_connected_member_over_disconnected_unseated(
+    tables,
+):
+    connect, tasks, mp = tables
+    host, visitor, player_c = connect(), connect(), connect()
+    code = cmd(host, "create", name="Host")["code"]
+    visitor_token = cmd(visitor, "watch", code=code)["token"]
+    player_c_token = join(player_c, code, 1, "Player C")
+    assert cmd(host, "start")["ok"]
+
+    visitor.disconnect(namespace=mp.NS)
+    table = mp.get_table(code)
+    _prime_final_trick_complete(table)
+    mp.save(table)
+    mp._jobs.clear()
+    tasks.clear()
+    assert cmd(host, "watch", code=code, token=table["host"])["ok"]
+    tasks.pop(0)()
+    assert table["status"] == "finished"
+
+    # Host leaves before disconnected visitor's timer fires: host migrates to connected Player C.
+    assert cmd(host, "leave")["ok"]
+    assert table["host"] == player_c_token
+    assert state(player_c)["lobby"]["isHost"] is True
+    assert visitor_token in table["unseated"]
+
+
+@pytest.mark.parametrize("bad_token", [[], {}, 123, True])
+def test_watch_ignores_non_string_and_unhashable_tokens(
+    tables, accounts, existing_user, bad_token
+):
+    connect, tasks, mp = tables
+    sign_in(accounts)
+    host = connect(accounts)
+    created = cmd(host, "create")
+    code, host_token = created["code"], created["token"]
+
+    # Signed-in user sending an unhashable/non-string token still reclaims their own seat cleanly.
+    reclaim = connect(accounts)
+    res_signed_in = cmd(reclaim, "watch", code=code, token=bad_token)
+    assert res_signed_in["ok"]
+    assert res_signed_in["token"] == host_token
+
+    # Guest watching a waiting lobby with an unhashable token is admitted cleanly as an unseated visitor.
+    guest_wait = connect()
+    res_wait = cmd(guest_wait, "watch", code=code, token=bad_token)
+    assert res_wait["ok"]
+    assert isinstance(res_wait["token"], str) and res_wait["token"]
+
+    # Guest spectating a started game with an unhashable token succeeds without TypeError.
+    assert cmd(host, "start")["ok"]
+    spectator = connect()
+    res_play = cmd(spectator, "watch", code=code, token=bad_token)
+    assert res_play["ok"]
+    assert res_play["token"] is None
+    assert state(spectator)["game"]["spectating"] is True
