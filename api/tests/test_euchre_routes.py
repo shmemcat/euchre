@@ -200,3 +200,66 @@ def test_account_deletion_removes_its_euchre_rankings(accounts, existing_user):
 def test_multiplayer_remains_empty_and_unknown_categories_fail(accounts):
     assert board(accounts, "multiplayer").json == {"monthly": [], "all_time": []}
     assert board(accounts, "unknown").status_code == 400
+
+
+def test_win_leaderboards_exclude_unverified_accounts(accounts, existing_user):
+    from euchre_server import app
+    from euchre_server.extensions import db
+    from euchre_server.models import EuchreGameResult
+    from tests.conftest import add_profile
+
+    unverified = add_profile(app, 44, "unverified_player", "cat", verified=False)
+    for category in ("easy", "multiplayer"):
+        db.session.add(
+            EuchreGameResult(
+                user_id=existing_user.id,
+                game_id=f"verified-{category}",
+                difficulty=category,
+                won=True,
+                conceded=False,
+                score=10,
+                opponent_score=4,
+                completed_at=NOW,
+            )
+        )
+        db.session.add(
+            EuchreGameResult(
+                user_id=unverified.id,
+                game_id=f"unverified-{category}-1",
+                difficulty=category,
+                won=True,
+                conceded=False,
+                score=10,
+                opponent_score=2,
+                completed_at=NOW,
+            )
+        )
+        db.session.add(
+            EuchreGameResult(
+                user_id=unverified.id,
+                game_id=f"unverified-{category}-2",
+                difficulty=category,
+                won=True,
+                conceded=False,
+                score=10,
+                opponent_score=3,
+                completed_at=NOW,
+            )
+        )
+    db.session.commit()
+
+    for category in ("easy", "multiplayer"):
+        data = board(accounts, category).json
+        for period in ("monthly", "all_time"):
+            assert data[period] == [
+                dict(
+                    rank=1,
+                    username="existing_hearts",
+                    profile_icon="user",
+                    games_won=1,
+                )
+            ]
+
+    achievements = board(accounts, "achievements").json
+    assert achievements["monthly"] == []
+    assert [row["username"] for row in achievements["all_time"]] == ["existing_hearts"]

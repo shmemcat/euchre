@@ -23,16 +23,12 @@ def tables(accounts, monkeypatch):
     from euchre_server import app, socketio
     from euchre_server import euchre_multiplayer as mp
 
+    mp.cancel_all_timers()
     mp._tables.clear()
     mp._clients.clear()
-    mp._jobs.clear()
     mp._disconnections.clear()
-    mp._idle.clear()
     tasks = []
-    monkeypatch.setattr(
-        socketio, "start_background_task", lambda fn: tasks.append(fn) or fn
-    )
-    monkeypatch.setattr(socketio, "sleep", lambda seconds: None)
+    monkeypatch.setattr(mp, "_start_timer", lambda job: tasks.append(job) or job)
     clients = []
 
     def connect(http=None):
@@ -51,11 +47,10 @@ def tables(accounts, monkeypatch):
     for client in clients:
         if client.is_connected(mp.NS):
             client.disconnect(namespace=mp.NS)
+    mp.cancel_all_timers()
     mp._tables.clear()
     mp._clients.clear()
-    mp._jobs.clear()
     mp._disconnections.clear()
-    mp._idle.clear()
 
 
 def cmd(client, kind, **data):
@@ -1758,18 +1753,16 @@ def test_restart_schedules_per_member_expiry_and_spectator_does_not_cancel(
         for s in (host, returning, reserved_guest, absent_seated, fin_host, fin_guest):
             s.disconnect(namespace=mp.NS)
 
+    mp.cancel_all_timers()
     mp._tables.clear()
     mp._clients.clear()
-    mp._empty_lobbies.clear()
-    mp._lobby_departures.clear()
 
     startup_tasks = []
     monkeypatch.setattr(
-        SocketIO,
-        "start_background_task",
-        lambda self, fn, *args, **kwargs: startup_tasks.append(fn) or fn,
+        mp,
+        "_start_timer",
+        lambda job: startup_tasks.append(job) or job,
     )
-    monkeypatch.setattr(SocketIO, "sleep", lambda self, seconds: None)
 
     restarted = create_app(config, accounts=peer)
     with restarted.app_context():
@@ -2320,3 +2313,195 @@ def test_finished_table_closes_when_last_seated_human_leaves_or_expires_with_uns
     assert visitor2_view["status"] == "closed"
     assert visitor2_view["isHost"] is False
     assert open_table_count() == 0
+
+
+def test_game_gate_reentrancy_and_per_thread_ownership():
+    import threading
+    from euchre_server.game_accounts import GameGate
+
+    gate = GameGate()
+    assert gate.owner is None
+    assert not gate._is_owned()
+
+    acquired = threading.Event()
+    release = threading.Event()
+    other_results = {}
+
+    def holder():
+        with gate:
+            with gate:
+                other_results["inside_owner"] = gate.owner
+                other_results["inside_owned"] = gate._is_owned()
+                acquired.set()
+                release.wait(timeout=5)
+        other_results["after_owner"] = gate.owner
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    try:
+        assert acquired.wait(timeout=5)
+        # Main thread does not hold the gate, so outside_gate assertions remain valid.
+        assert gate.owner is None
+        assert not gate._is_owned()
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+    assert other_results["inside_owner"] is not None
+    assert other_results["inside_owned"] is True
+    assert other_results["after_owner"] is None
+    assert gate.owner is None
+
+
+def test_racing_timer_cancellation_is_a_safe_noop_and_cleans_session(
+    app, tables, monkeypatch
+):
+    import threading
+    from euchre_server.extensions import db
+
+    connect, tasks, mp = tables
+    host, guest = connect(), connect()
+    created = cmd(host, "create", name="Host")
+    code = created["code"]
+    guest_token = join(guest, code, 1, "Guest")
+    tasks.clear()
+
+    guest.disconnect(namespace=mp.NS)
+    assert len(tasks) == 1
+    disconnect_job = tasks.pop(0)
+
+    removed_in_thread = []
+    real_remove = db.session.remove
+
+    def spy_remove():
+        removed_in_thread.append(threading.get_ident())
+        return real_remove()
+
+    monkeypatch.setattr(db.session, "remove", spy_remove)
+
+    # Simulate a racing timer callback that already entered _callback before
+    # cancellation took effect and is waiting to acquire _lock.
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def racing_timer():
+        entered.set()
+        disconnect_job._callback(disconnect_job)
+        finished.set()
+
+    with mp._lock:
+        thread = threading.Thread(target=racing_timer)
+        thread.start()
+        assert entered.wait(timeout=5)
+        # Reconnect cancels the timer while the racing thread is waiting on _lock.
+        guest_reconnected = connect()
+        assert cmd(guest_reconnected, "watch", code=code, token=guest_token)["ok"]
+        assert disconnect_job.cancelled is True
+
+    assert finished.wait(timeout=5)
+    thread.join(timeout=5)
+    # Guest seat was preserved and the background thread cleaned up db.session.
+    assert mp.get_table(code)["seats"][1]["token"] == guest_token
+    assert thread.ident in removed_in_thread
+
+
+def test_real_timer_fires_bot_turn_and_removes_thread_session(app, monkeypatch):
+    import threading
+    from euchre_server import euchre_multiplayer as mp
+    from euchre_server.extensions import db
+    from tests.conftest import CSRF
+
+    removed_threads = []
+    real_remove = db.session.remove
+
+    def spy_remove():
+        removed_threads.append(threading.get_ident())
+        return real_remove()
+
+    monkeypatch.setattr(db.session, "remove", spy_remove)
+    real_start = mp._start_timer
+
+    def fast_start(job):
+        job.delay = 0.01
+        return real_start(job)
+
+    monkeypatch.setattr(mp, "_start_timer", fast_start)
+
+    socketio = app.extensions["socketio"]
+    host = socketio.test_client(
+        app, namespace=mp.NS, flask_test_client=app.test_client(), auth={"csrf": CSRF}
+    )
+    try:
+        created = cmd(host, "create", name="Host")
+        code = created["code"]
+        assert cmd(host, "start", difficulty="easy")["ok"]
+        with app.app_context():
+            with mp._lock:
+                table = mp.get_table(code)
+                table["game"].update(phase="bidding1", turn=1, passes=0)
+                mp.save(table)
+                mp.cancel_table_job(code)
+            before_state = mp.job_state(mp.get_table(code))
+        assert cmd(host, "watch", code=code, token=created["token"])["ok"]
+
+        deadline = mp.time.monotonic() + 5.0
+        while mp.time.monotonic() < deadline:
+            with app.app_context(), mp._lock:
+                if mp.job_state(mp.get_table(code)) != before_state:
+                    break
+            mp.time.sleep(0.01)
+        with app.app_context():
+            assert mp.job_state(mp.get_table(code)) != before_state
+        assert any(tid != threading.get_ident() for tid in removed_threads)
+    finally:
+        with app.app_context():
+            mp.cancel_all_timers()
+        if host.is_connected(mp.NS):
+            host.disconnect(namespace=mp.NS)
+
+
+def test_bot_job_reschedules_atomically_and_skips_ghost_timer_when_cancelled(
+    tables, monkeypatch
+):
+    connect, tasks, mp = tables
+    host = connect()
+    created = cmd(host, "create", name="Host")
+    code = created["code"]
+    assert cmd(host, "start", difficulty="easy")["ok"]
+    table = mp.get_table(code)
+    table["game"].update(phase="bidding1", turn=1, passes=0)
+    mp.save(table)
+    mp.cancel_table_job(code)
+    tasks.clear()
+
+    assert cmd(host, "watch", code=code, token=created["token"])["ok"]
+    assert len(tasks) == 1
+    first_job = tasks.pop(0)
+
+    # Case 1: state changed to another bot turn before first_job ran -> atomic reschedule.
+    table["game"].update(turn=2, passes=1)
+    mp.save(table)
+    first_job()
+    assert len(tasks) == 1
+    second_job = tasks.pop(0)
+    assert mp._jobs.get(code) is second_job
+
+    # Case 2: table closes and cancels second_job while bot_action is running outside _lock ->
+    # second_job must not apply a move or schedule any ghost timer.
+    real_bot_action = mp.bot_action
+
+    def cancel_mid_thought(observation):
+        action = real_bot_action(observation)
+        with mp._lock:
+            current = mp.get_table(code)
+            current["status"] = "closed"
+            mp.save(current)
+            mp.cancel_table_job(code)
+        return action
+
+    monkeypatch.setattr(mp, "bot_action", cancel_mid_thought)
+    second_job()
+    assert second_job.cancelled is True
+    assert code not in mp._jobs
+    assert tasks == []
+    assert mp.get_table(code)["status"] == "closed"

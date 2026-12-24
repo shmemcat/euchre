@@ -62,7 +62,7 @@ meaning. Private interfaces must stay behind the gateway's `_internal` deny
 rules and inside the private service network.
 
 The image runs `gunicorn -c gunicorn_conf.py euchre_server.wsgi:app` on port
-5002, with one eventlet worker. The single process owns all table state,
+5002, with one threaded (`gthread`) worker. The single process owns all table state,
 reentrant write gates, bot jobs, and disconnect timers. Identity checks happen
 outside the write gate; signed commands revalidate access, and outages return a
 retryable error without downgrading a player or forfeiting their seat. Existing

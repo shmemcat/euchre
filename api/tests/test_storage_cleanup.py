@@ -174,3 +174,63 @@ def test_compaction_fences_a_writer_that_read_the_old_revision(
 
     assert delete_account(accounts).json["deleted"]
     assert db.session.get(EuchreSavedGame, game["id"]) is None
+
+
+def test_storage_cleanup_worker_runs_on_daemon_thread_and_stops_cleanly(
+    app, tmp_path, monkeypatch
+):
+    import threading
+    from euchre_server import create_app
+    from euchre_server.extensions import db
+    from euchre_server.schema import upgrade_schema
+    from sqlalchemy import text
+
+    ran = threading.Event()
+    removed_threads = []
+    real_remove = db.session.remove
+
+    def spy_remove():
+        removed_threads.append(threading.get_ident())
+        return real_remove()
+
+    monkeypatch.setattr(db.session, "remove", spy_remove)
+    import euchre_server.storage_cleanup as sc
+
+    real_cleanup = sc.cleanup_closed_games
+
+    def spy_cleanup(*args, **kwargs):
+        result = real_cleanup(*args, **kwargs)
+        ran.set()
+        return result
+
+    monkeypatch.setattr(sc, "cleanup_closed_games", spy_cleanup)
+    config = {
+        **app.config,
+        "SQLALCHEMY_DATABASE_URI": f"sqlite:///{tmp_path / 'cleanup.sqlite'}",
+        "START_STORAGE_CLEANUP": False,
+    }
+    setup_app = create_app(config, accounts=app.extensions["accounts"])
+    with setup_app.app_context():
+        db.session.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY)"))
+        db.session.commit()
+        upgrade_schema()
+        db.session.remove()
+        db.engine.dispose()
+
+    worker_app = create_app(
+        {**config, "START_STORAGE_CLEANUP": True},
+        accounts=app.extensions["accounts"],
+    )
+    thread = worker_app.extensions["storage_cleanup_thread"]
+    stop = worker_app.extensions["storage_cleanup_stop"]
+    try:
+        assert thread.daemon is True
+        assert ran.wait(timeout=5)
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        with worker_app.app_context():
+            db.session.remove()
+            db.engine.dispose()
+    assert thread.ident in removed_threads

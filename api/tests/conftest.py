@@ -100,6 +100,12 @@ def app():
         yield app
     finally:
         with app.app_context():
+            from euchre_server import euchre_multiplayer as mp
+
+            mp.cancel_all_timers()
+            stop = app.extensions.get("storage_cleanup_stop")
+            if stop is not None:
+                stop.set()
             db.session.remove()
             db.engine.dispose()
         euchre_server._default_app = previous

@@ -10,8 +10,8 @@ import copy
 import hashlib
 import json
 import secrets
+import threading
 import time
-from greenlet import getcurrent
 from datetime import datetime, timezone
 
 from euchre_server.game_accounts import euchre_lock, is_deleted
@@ -43,12 +43,98 @@ _lobby_departures = runtime_state("euchre.lobby_departures")
 _lock = runtime_state("euchre.lock", euchre_lock)
 
 
+class CancelableTimer:
+    """Thread-safe one-shot timer; callbacks re-check cancellation under _lock."""
+
+    def __init__(self, delay, callback):
+        self.delay = max(0.0, float(delay))
+        self._callback = callback
+        self._state_lock = threading.Lock()
+        self._cancelled = False
+        self._timer = None
+
+    @property
+    def cancelled(self):
+        with self._state_lock:
+            return self._cancelled
+
+    def cancel(self):
+        with self._state_lock:
+            self._cancelled = True
+            timer = self._timer
+        if timer is not None:
+            timer.cancel()
+
+    def __call__(self):
+        if self.cancelled:
+            return
+        self._callback(self)
+
+    def start(self):
+        with self._state_lock:
+            if self._cancelled:
+                return self
+            timer = threading.Timer(self.delay, self)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+        return self
+
+
+def _start_timer(job):
+    return job.start()
+
+
+def _cancel_job(job):
+    cancel = getattr(job, "cancel", None)
+    if callable(cancel):
+        cancel()
+
+
 def cancel_idle(token):
     timer = _idle.pop(token, None)
     for job in (timer or {}).get("jobs", []):
-        green = getattr(job, "g", None)
-        if green is not None and green is not getcurrent():
-            green.kill()
+        _cancel_job(job)
+
+
+def cancel_lobby_departure(code, token):
+    job = _lobby_departures.pop((code, token), None)
+    if job is not None:
+        if _empty_lobbies.get(code) is job:
+            _empty_lobbies.pop(code, None)
+        _cancel_job(job)
+
+
+def cancel_empty_lobby(code):
+    job = _empty_lobbies.pop(code, None)
+    if job is not None and job not in _lobby_departures.values():
+        _cancel_job(job)
+
+
+def clear_lobby_disconnects(code):
+    for membership in [key for key in _lobby_departures if key[0] == code]:
+        job = _lobby_departures.pop(membership, None)
+        if job is not None:
+            _cancel_job(job)
+    job = _empty_lobbies.pop(code, None)
+    if job is not None:
+        _cancel_job(job)
+
+
+def cancel_table_job(code):
+    job = _jobs.pop(code, None)
+    if job is not None:
+        _cancel_job(job)
+
+
+def cancel_all_timers():
+    for store in (_jobs, _empty_lobbies, _lobby_departures):
+        for key in list(store):
+            job = store.pop(key, None)
+            if job is not None:
+                _cancel_job(job)
+    for token in list(_idle):
+        cancel_idle(token)
 
 
 def save(table):
@@ -529,56 +615,77 @@ def register_euchre_socket(socketio, app):
             table.get("game") and table["game"]["phase"] != "game_over"
         ):
             return
-        marker = object()
         membership = (code, token)
-        _lobby_departures[membership] = marker
+        cancel_lobby_departure(code, token)
+
+        def close_empty(job):
+            with app.app_context():
+                try:
+                    with _lock:
+                        if job.cancelled or _lobby_departures.get(membership) is not job:
+                            return
+                        _lobby_departures.pop(membership, None)
+                        last_departure = _empty_lobbies.get(code) is job
+                        if last_departure:
+                            _empty_lobbies.pop(code, None)
+                        try:
+                            current = get_table(code)
+                        except ValueError:
+                            return
+                        if current["status"] == "closed" or (
+                            current.get("game") and current["game"]["phase"] != "game_over"
+                        ):
+                            return
+                        if any(
+                            c.get("code") == code and c.get("token") == token
+                            for c in _clients.values()
+                        ):
+                            return
+                        if last_departure and not any(
+                            c.get("code") == code and c.get("token")
+                            for c in _clients.values()
+                        ):
+                            current["status"] = "closed"
+                            changed(current)
+                            return
+                        index = seat_for(current, token)
+                        if index is not None:
+                            current["seats"][index] = None
+                        else:
+                            current["unseated"].pop(token, None)
+                        captains(current)
+                        migrate_host(current)
+                        if not any(
+                            m.get("token") and not m.get("bot") for m in members(current)
+                        ):
+                            current["status"] = "closed"
+                        changed(current)
+                except Exception:
+                    db.session.rollback()
+                    app.logger.exception("Euchre lobby disconnect timer failed")
+                finally:
+                    db.session.remove()
+
+        job = CancelableTimer(delay, close_empty)
+        _lobby_departures[membership] = job
         if track_empty and not any(
             c.get("code") == code and c.get("token") for c in _clients.values()
         ):
-            _empty_lobbies[code] = marker
-
-        def close_empty():
-            socketio.sleep(delay)
-            with app.app_context(), _lock:
-                if _lobby_departures.get(membership) is not marker:
-                    return
+            previous_empty = _empty_lobbies.get(code)
+            if (
+                previous_empty is not None
+                and previous_empty not in _lobby_departures.values()
+            ):
+                _cancel_job(previous_empty)
+            _empty_lobbies[code] = job
+        try:
+            _start_timer(job)
+        except Exception:
+            if _lobby_departures.get(membership) is job:
                 _lobby_departures.pop(membership, None)
-                last_departure = _empty_lobbies.get(code) is marker
-                if last_departure:
-                    _empty_lobbies.pop(code, None)
-                try:
-                    current = get_table(code)
-                except ValueError:
-                    return
-                if current["status"] == "closed" or (
-                    current.get("game") and current["game"]["phase"] != "game_over"
-                ):
-                    return
-                if any(
-                    c.get("code") == code and c.get("token") == token
-                    for c in _clients.values()
-                ):
-                    return
-                if last_departure and not any(
-                    c.get("code") == code and c.get("token")
-                    for c in _clients.values()
-                ):
-                    current["status"] = "closed"
-                    changed(current)
-                    return
-                index = seat_for(current, token)
-                if index is not None:
-                    current["seats"][index] = None
-                else:
-                    current["unseated"].pop(token, None)
-                captains(current)
-                migrate_host(current)
-                if not any(
-                    m.get("token") and not m.get("bot") for m in members(current)
-                ):
-                    current["status"] = "closed"
-                changed(current)
-        socketio.start_background_task(close_empty)
+            if _empty_lobbies.get(code) is job:
+                _empty_lobbies.pop(code, None)
+            raise
 
     def release_presence(code, token):
         if not code or not token:
@@ -605,11 +712,6 @@ def register_euchre_socket(socketio, app):
                     namespace=NS,
                 )
 
-    def clear_lobby_disconnects(code):
-        _empty_lobbies.pop(code, None)
-        for membership in [key for key in _lobby_departures if key[0] == code]:
-            _lobby_departures.pop(membership, None)
-
     def schedule_finished_disconnects(table):
         if table["status"] != "finished":
             return
@@ -635,6 +737,8 @@ def register_euchre_socket(socketio, app):
         clear_legacy_idle_timers(table)
         if table["status"] in ("playing", "closed"):
             clear_lobby_disconnects(table["code"])
+        if table["status"] == "closed":
+            cancel_table_job(table["code"])
         broadcast(table)
         schedule(table)
         schedule_finished_disconnects(table)
@@ -654,53 +758,63 @@ def register_euchre_socket(socketio, app):
             return
         phase = table["game"]["phase"]
         passes = table["game"]["passes"]
-        marker = object()
+        delay = (
+            1.8
+            if phase == "trick_complete"
+            # 0.75s shuffle + 3.6s deal, then the usual bidding pause.
+            else 5.45 if phase == "bidding1" and passes == 0 else 1.1
+        )
 
-        def run():
-            reschedule = None
-            try:
-                socketio.sleep(
-                    1.8
-                    if phase == "trick_complete"
-                    # 0.75s shuffle + 3.6s deal, then the usual bidding pause.
-                    else 5.45 if phase == "bidding1" and passes == 0 else 1.1
-                )
-                with app.app_context(), _lock:
-                    try:
-                        current = get_table(code)
-                    except ValueError:
-                        return
-                    if job_state(current) != expected:
-                        reschedule = current
-                        return
-                    observation = copy.deepcopy(current["game"])
-                # Simulations yield between sampled deals, outside the table lock.
-                # Another table or reconnect can proceed while this bot thinks.
-                action = bot_action(observation, cooperate=lambda: socketio.sleep(0))
-                with app.app_context(), _lock:
-                    try:
-                        current = get_table(code)
-                    except ValueError:
-                        return
-                    if job_state(current) == expected:
-                        current["game"] = apply_action(current["game"], action)
-                        if _jobs.get(code) is marker:
+        def run(job):
+            with app.app_context():
+                try:
+                    with _lock:
+                        if job.cancelled or _jobs.get(code) is not job:
+                            return
+                        try:
+                            current = get_table(code)
+                        except ValueError:
+                            return
+                        if job_state(current) != expected:
                             _jobs.pop(code, None)
-                        changed(current)
-                    else:
-                        reschedule = current
-            finally:
-                with app.app_context(), _lock:
-                    if _jobs.get(code) is marker:
-                        _jobs.pop(code, None)
-                    if reschedule is not None:
-                        schedule(reschedule)
+                            schedule(current)
+                            return
+                        observation = copy.deepcopy(current["game"])
+                    # Run bot simulations outside the table lock so other tables and
+                    # socket handlers proceed concurrently on other threads.
+                    action = bot_action(observation)
+                    with _lock:
+                        if job.cancelled or _jobs.get(code) is not job:
+                            return
+                        try:
+                            current = get_table(code)
+                        except ValueError:
+                            return
+                        if job_state(current) == expected:
+                            current["game"] = apply_action(current["game"], action)
+                            _jobs.pop(code, None)
+                            changed(current)
+                        else:
+                            _jobs.pop(code, None)
+                            schedule(current)
+                except Exception:
+                    db.session.rollback()
+                    app.logger.exception("Euchre bot job failed")
+                    raise
+                finally:
+                    try:
+                        with _lock:
+                            if _jobs.get(code) is job:
+                                _jobs.pop(code, None)
+                    finally:
+                        db.session.remove()
 
-        _jobs[code] = marker
+        job = CancelableTimer(delay, run)
+        _jobs[code] = job
         try:
-            socketio.start_background_task(run)
+            _start_timer(job)
         except Exception:
-            if _jobs.get(code) is marker:
+            if _jobs.get(code) is job:
                 _jobs.pop(code, None)
             raise
 
@@ -947,8 +1061,8 @@ def register_euchre_socket(socketio, app):
                     previous_token = client.get("token")
                     client.update(code=table["code"], token=token)
                     if token is not None:
-                        _empty_lobbies.pop(table["code"], None)
-                        _lobby_departures.pop((table["code"], token), None)
+                        cancel_empty_lobby(table["code"])
+                        cancel_lobby_departure(table["code"], token)
                     previous_disconnected = False
                     if previous_code != table["code"]:
                         release_presence(previous_code, previous_token)
@@ -1167,9 +1281,7 @@ def register_euchre_socket(socketio, app):
                             or (s.get("token") and not connected(s["token"]))
                         ):
                             if s.get("token"):
-                                _lobby_departures.pop(
-                                    (table["code"], s["token"]), None
-                                )
+                                cancel_lobby_departure(table["code"], s["token"])
                             table["seats"][i] = None
                     for disconnected_token in [
                         tok
@@ -1177,9 +1289,7 @@ def register_euchre_socket(socketio, app):
                         if not connected(tok)
                     ]:
                         table["unseated"].pop(disconnected_token, None)
-                        _lobby_departures.pop(
-                            (table["code"], disconnected_token), None
-                        )
+                        cancel_lobby_departure(table["code"], disconnected_token)
                     captains(table)
                     migrate_host(table)
                 elif kind == "play_again":
@@ -1230,32 +1340,46 @@ def register_euchre_socket(socketio, app):
                 )
 
     def schedule_startup_lobby_expiry(code, delay):
-        marker = object()
-        _empty_lobbies[code] = marker
-
-        def close_if_abandoned():
-            socketio.sleep(delay)
-            with app.app_context(), _lock:
-                if _empty_lobbies.get(code) is not marker:
-                    return
-                _empty_lobbies.pop(code, None)
-                if any(
-                    c.get("code") == code and c.get("token")
-                    for c in _clients.values()
-                ):
-                    return
+        def close_if_abandoned(job):
+            with app.app_context():
                 try:
-                    current = get_table(code)
-                except ValueError:
-                    return
-                if current["status"] == "closed" or (
-                    current.get("game") and current["game"]["phase"] != "game_over"
-                ):
-                    return
-                current["status"] = "closed"
-                changed(current)
+                    with _lock:
+                        if job.cancelled or _empty_lobbies.get(code) is not job:
+                            return
+                        _empty_lobbies.pop(code, None)
+                        if any(
+                            c.get("code") == code and c.get("token")
+                            for c in _clients.values()
+                        ):
+                            return
+                        try:
+                            current = get_table(code)
+                        except ValueError:
+                            return
+                        if current["status"] == "closed" or (
+                            current.get("game")
+                            and current["game"]["phase"] != "game_over"
+                        ):
+                            return
+                        current["status"] = "closed"
+                        changed(current)
+                except Exception:
+                    db.session.rollback()
+                    app.logger.exception("Euchre startup lobby expiry failed")
+                finally:
+                    db.session.remove()
 
-        socketio.start_background_task(close_if_abandoned)
+        job = CancelableTimer(delay, close_if_abandoned)
+        previous = _empty_lobbies.get(code)
+        if previous is not None and previous not in _lobby_departures.values():
+            _cancel_job(previous)
+        _empty_lobbies[code] = job
+        try:
+            _start_timer(job)
+        except Exception:
+            if _empty_lobbies.get(code) is job:
+                _empty_lobbies.pop(code, None)
+            raise
 
     # Preserve recently active waiting rooms across brief restarts for the
     # normal reconnect grace window; close older abandoned lobbies immediately.
@@ -1264,34 +1388,35 @@ def register_euchre_socket(socketio, app):
         from euchre_server.storage_cleanup import table_status_expr
 
         if schema_ready():
-            now = time.time()
-            dirty = False
-            for row in EuchreTable.query.filter(
-                table_status_expr() != "closed"
-            ).all():
-                snapshot = json.loads(row.snapshot)
-                if snapshot.get("status") != "closed" and (
-                    not snapshot.get("game")
-                    or snapshot["game"]["phase"] == "game_over"
-                ):
-                    age = now - snapshot.get("touched", 0)
-                    if age >= LOBBY_RECONNECT_SECONDS:
-                        snapshot["status"] = "closed"
-                        snapshot.setdefault("_closed_at", now)
-                        row.updated_at = utcnow()
-                        row.snapshot = json.dumps(snapshot)
-                        dirty = True
-                    else:
-                        delay = max(0, LOBBY_RECONNECT_SECONDS - age)
-                        schedule_startup_lobby_expiry(row.code, delay)
-                        for member in members(snapshot):
-                            if member.get("token") and not member.get("bot"):
-                                schedule_lobby_disconnect(
-                                    row.code,
-                                    member["token"],
-                                    delay=delay,
-                                    track_empty=False,
-                                    table=snapshot,
-                                )
-            if dirty:
-                db.session.commit()
+            with _lock:
+                now = time.time()
+                dirty = False
+                for row in EuchreTable.query.filter(
+                    table_status_expr() != "closed"
+                ).all():
+                    snapshot = json.loads(row.snapshot)
+                    if snapshot.get("status") != "closed" and (
+                        not snapshot.get("game")
+                        or snapshot["game"]["phase"] == "game_over"
+                    ):
+                        age = now - snapshot.get("touched", 0)
+                        if age >= LOBBY_RECONNECT_SECONDS:
+                            snapshot["status"] = "closed"
+                            snapshot.setdefault("_closed_at", now)
+                            row.updated_at = utcnow()
+                            row.snapshot = json.dumps(snapshot)
+                            dirty = True
+                        else:
+                            delay = max(0, LOBBY_RECONNECT_SECONDS - age)
+                            schedule_startup_lobby_expiry(row.code, delay)
+                            for member in members(snapshot):
+                                if member.get("token") and not member.get("bot"):
+                                    schedule_lobby_disconnect(
+                                        row.code,
+                                        member["token"],
+                                        delay=delay,
+                                        track_empty=False,
+                                        table=snapshot,
+                                    )
+                if dirty:
+                    db.session.commit()

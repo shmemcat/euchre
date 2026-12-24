@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import threading
 import time
 from datetime import timezone
 
@@ -136,9 +137,12 @@ def cleanup_closed_games(now=None, *, limit=200):
     }
 
 
-def register_maintenance(app, socketio):
+def register_maintenance(app, socketio=None):
     from .euchre_multiplayer import _lock
     from .schema import schema_ready
+
+    stop_event = threading.Event()
+    app.extensions["storage_cleanup_stop"] = stop_event
 
     def run(now=None):
         with app.app_context(), _lock:
@@ -149,14 +153,22 @@ def register_maintenance(app, socketio):
     app.extensions["cleanup_storage"] = run
 
     def worker():
-        while True:
+        while not stop_event.is_set():
             try:
                 run()
             except Exception:
                 with app.app_context():
                     db.session.rollback()
                 app.logger.exception("Euchre storage cleanup failed")
-            socketio.sleep(CLEANUP_INTERVAL_SECONDS)
+            finally:
+                with app.app_context():
+                    db.session.remove()
+            if stop_event.wait(CLEANUP_INTERVAL_SECONDS):
+                break
 
     if app.config.get("START_STORAGE_CLEANUP", not app.testing):
-        socketio.start_background_task(worker)
+        thread = threading.Thread(
+            target=worker, name="euchre-storage-cleanup", daemon=True
+        )
+        app.extensions["storage_cleanup_thread"] = thread
+        thread.start()

@@ -20,10 +20,7 @@ def test_saved_games_list_includes_all_owned_bots_but_no_waiting_lobbies(app, ac
     assert stranger.get("/account/euchre/saved-games").status_code == 401
 
 
-def test_waiting_lobby_closes_after_last_viewer_and_reconnect_cancels_cleanup(tables, monkeypatch):
-    from euchre_server import socketio
-    delays = []
-    monkeypatch.setattr(socketio, "sleep", delays.append)
+def test_waiting_lobby_closes_after_last_viewer_and_reconnect_cancels_cleanup(tables):
     connect, tasks, mp = tables
     host = connect()
     created = cmd(host, "create")
@@ -31,12 +28,14 @@ def test_waiting_lobby_closes_after_last_viewer_and_reconnect_cancels_cleanup(ta
     close = tasks.pop()
     returning = connect()
     assert cmd(returning, "watch", code=created["code"], token=created["token"])["ok"]
+    assert close.cancelled is True
     close()
     assert mp.get_table(created["code"])["status"] == "waiting"
     assert cmd(returning, "unwatch", code=created["code"])["ok"]
-    tasks.pop()()
+    second = tasks.pop()
+    second()
     assert mp.get_table(created["code"])["status"] == "closed"
-    assert delays == [120, 120]
+    assert [close.delay, second.delay] == [120, 120]
 
 
 def test_started_game_survives_unwatch_and_is_listed_on_another_device(app, accounts, existing_user, tables):
@@ -99,11 +98,8 @@ def test_legacy_concessions_close_unfinished_games_and_preserve_finished_results
 
 
 @pytest.mark.parametrize("guest_also_leaves", [False, True])
-def test_waiting_member_expires_and_host_migrates_only_after_the_last_tab_disconnects(tables, monkeypatch, guest_also_leaves):
-    from euchre_server import socketio
+def test_waiting_member_expires_and_host_migrates_only_after_the_last_tab_disconnects(tables, guest_also_leaves):
     connect, tasks, mp = tables
-    delays = []
-    monkeypatch.setattr(socketio, "sleep", delays.append)
     host = connect()
     created = cmd(host, "create")
     guest = connect()
@@ -117,12 +113,14 @@ def test_waiting_member_expires_and_host_migrates_only_after_the_last_tab_discon
     assert mp.member_for(mp.get_table(created["code"]), created["token"]) is not None
     if guest_also_leaves:
         guest.disconnect(namespace=mp.NS)
-    tasks.pop(0)()
+    first = tasks.pop(0)
+    first()
     table = mp.get_table(created["code"])
     assert table["status"] == "waiting" and table["host"] == guest_token
     assert mp.member_for(table, created["token"]) is None
     if not guest_also_leaves:
         guest.disconnect(namespace=mp.NS)
     assert table["status"] == "waiting"
-    tasks.pop(0)()
-    assert table["status"] == "closed" and delays == [120, 120]
+    second = tasks.pop(0)
+    second()
+    assert table["status"] == "closed" and [first.delay, second.delay] == [120, 120]

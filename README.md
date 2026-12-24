@@ -35,7 +35,7 @@ Part of [Cards](https://cards.shmem.dev/), alongside
 ### Backend
 
 - **Flask + Flask-SocketIO** -- REST endpoints and authoritative multiplayer over Socket.IO
-- **Gunicorn + Eventlet** -- serving requests, bot jobs, and multiplayer timers
+- **Gunicorn (`gthread`) + simple-websocket** -- serving requests, bot jobs, and multiplayer timers
 - **SQLAlchemy + PostgreSQL** -- production game results and recoverable table snapshots
 - **Alembic** -- explicit game-owned schema migrations
 - **Shared Cards accounts service** -- identity, sessions, email verification, and password recovery

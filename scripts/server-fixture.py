@@ -1,9 +1,5 @@
 """Disposable independent server for cross-service HTTP/Socket.IO rehearsal."""
 
-import eventlet
-
-eventlet.monkey_patch()
-
 import json
 from pathlib import Path
 import re
@@ -14,6 +10,7 @@ from sqlalchemy import event
 root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(root / "api"))
 from euchre_server import create_app
+from euchre_server import euchre_multiplayer as mp
 from euchre_server.extensions import db
 from euchre_server.models import EuchreTable, EuchreGameResult
 from euchre_server.schema import upgrade_schema
@@ -63,9 +60,16 @@ def outside_lock(*args, **kwargs):
 provider._call = outside_lock
 socketio = app.extensions["socketio"]
 # Accelerate animations/bot pauses, preserving the real disconnect grace.
-socketio.sleep = lambda seconds: eventlet.sleep(
-    min(seconds, 0.001) if seconds < 30 else seconds
-)
+real_start_timer = mp._start_timer
+
+
+def fast_start_timer(job):
+    if job.delay < 30:
+        job.delay = min(job.delay, 0.001)
+    return real_start_timer(job)
+
+
+mp._start_timer = fast_start_timer
 
 
 @app.get("/_internal/test/state")
@@ -82,5 +86,10 @@ def state():
 
 
 socketio.run(
-    app, host="127.0.0.1", port=int(port), use_reloader=False, log_output=False
+    app,
+    host="127.0.0.1",
+    port=int(port),
+    use_reloader=False,
+    log_output=False,
+    allow_unsafe_werkzeug=True,
 )

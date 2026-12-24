@@ -7,8 +7,7 @@ from functools import wraps
 import json
 import secrets
 import sys
-from eventlet.semaphore import Semaphore
-from greenlet import getcurrent
+import threading
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -47,25 +46,32 @@ def is_deleted(user_id, game=None):
 
 
 class GameGate:
-    """Greenlet-aware reentrant gate; never held during identity validation."""
+    """Thread-aware reentrant gate; never held during identity validation."""
 
     def __init__(self):
-        self.lock, self.owner, self.depth = Semaphore(), None, 0
+        self.lock = threading.RLock()
+        self._owner = None
+        self.depth = 0
+
+    @property
+    def owner(self):
+        ident = threading.get_ident()
+        return ident if self._owner == ident else None
+
+    def _is_owned(self):
+        return self._owner == threading.get_ident()
 
     def __enter__(self):
-        actor = getcurrent()
-        if self.owner is actor:
-            self.depth += 1
-        else:
-            self.lock.acquire()
-            self.owner, self.depth = actor, 1
+        self.lock.acquire()
+        self._owner = threading.get_ident()
+        self.depth += 1
         return self
 
     def __exit__(self, *args):
         self.depth -= 1
         if not self.depth:
-            self.owner = None
-            self.lock.release()
+            self._owner = None
+        self.lock.release()
 
 
 def game_lock():
@@ -73,9 +79,9 @@ def game_lock():
 
 
 def euchre_lock():
-    native = Semaphore()
+    native = threading.RLock()
 
-    # __enter__ can be called by concurrent greenlets: do not store their
+    # __enter__ can be called by concurrent threads: do not store their
     # contexts on the shared lock object.
     class Composite:
         def __enter__(self):
@@ -89,8 +95,10 @@ def euchre_lock():
             return self
 
         def __exit__(self, *args):
-            native.release()
-            return game_lock().__exit__(*args)
+            try:
+                native.release()
+            finally:
+                game_lock().__exit__(*args)
 
     return Composite()
 
@@ -175,9 +183,10 @@ def _finalize_euchre_cleanup(effects):
         for token in tokens:
             mp._disconnections.pop(token, None)
             mp.cancel_idle(token)
-            mp._lobby_departures.pop((code, token), None)
+            mp.cancel_lobby_departure(code, token)
         if snapshot["status"] == "closed":
-            mp._empty_lobbies.pop(code, None)
+            mp.clear_lobby_disconnects(code)
+            mp.cancel_table_job(code)
         if code in mp._tables or snapshot["status"] == "playing":
             mp._tables[code] = snapshot
         if publish:

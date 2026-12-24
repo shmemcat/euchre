@@ -1,6 +1,7 @@
-# A single eventlet worker owns all Euchre tables, locks, and bot/expiry timers.
-worker_class = "eventlet"
+# A single gthread worker owns all Euchre tables, locks, and bot/expiry timers.
+worker_class = "gthread"
 workers = 1
+threads = 20
 bind = "0.0.0.0:5002"
 graceful_timeout = 10
 accesslog = "-"

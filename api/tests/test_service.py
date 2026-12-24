@@ -54,7 +54,7 @@ def test_server_imports_and_runs_without_hearts_or_account_implementation():
 import importlib.abc, sys
 class NoOtherServices(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'hearts', 'cards_accounts', 'argon2', 'jwt'}:
+        if fullname.split('.')[0] in {'hearts', 'cards_accounts', 'argon2', 'jwt', 'eventlet', 'greenlet'}:
             raise AssertionError('Unexpected service dependency: ' + fullname)
 sys.meta_path.insert(0, NoOtherServices())
 from euchre_server import create_app
@@ -301,12 +301,13 @@ def test_remote_read_only_lookups_retry_interrupted_responses(app, monkeypatch):
 
 
 def test_socketio_buffer_limit_localhost_origins_and_saved_game_rate_limits(app):
+    assert app.extensions["socketio"].async_mode == "threading"
     assert app.extensions["socketio"].server.eio.max_http_buffer_size == 32 * 1024
     peer = RemoteAccounts("http://accounts.invalid", "euchre-game", "r" * 40)
-    for port in (3000, 3001, 3002, 3003, 3004):
+    for port in range(3000, 3020):
         with app.test_request_context(headers={"Origin": f"http://localhost:{port}"}):
             assert peer.valid_origin() is True
-    with app.test_request_context(headers={"Origin": "http://localhost:3005"}):
+    with app.test_request_context(headers={"Origin": "http://localhost:3020"}):
         assert peer.valid_origin() is False
 
     bound = app.extensions["cards_limiter"]
