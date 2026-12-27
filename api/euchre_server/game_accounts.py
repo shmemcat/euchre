@@ -12,6 +12,7 @@ import threading
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, select
 from sqlalchemy.exc import SQLAlchemyError
+from wsproto.utilities import ProtocolError as WebSocketProtocolError
 from euchre_server.extensions import db
 from euchre_server.account_contracts import AccountsUnavailable
 from euchre_server.time_utils import utcnow
@@ -487,7 +488,7 @@ def _has_connected_namespace(server, eio_sid):
     return False
 
 
-def _close_eio_session(eio, eio_sid, socket_cap_lock):
+def _close_eio_session(eio, eio_sid, socket_cap_lock, server=None):
     with socket_cap_lock:
         eio_socket = eio.sockets.pop(eio_sid, None)
     if eio_socket is not None:
@@ -496,6 +497,17 @@ def _close_eio_session(eio, eio_sid, socket_cap_lock):
             abort=False,
             reason=eio.reason.SERVER_DISCONNECT,
         )
+    if server is not None:
+        server.environ.pop(eio_sid, None)
+
+
+def _has_websocket_upgrade_headers(environ):
+    upgrade = (environ.get("HTTP_UPGRADE") or "").lower()
+    connections = [
+        part.strip().lower()
+        for part in (environ.get("HTTP_CONNECTION") or "").split(",")
+    ]
+    return upgrade == "websocket" and "upgrade" in connections
 
 
 def install_engineio_guard(socketio, app):
@@ -510,9 +522,13 @@ def install_engineio_guard(socketio, app):
     def guarded_eio_handle_connect(
         environ, start_response, transport, jsonp_index=None
     ):
+        if transport == "websocket" and not _has_websocket_upgrade_headers(environ):
+            return eio._bad_request("Invalid websocket upgrade")
         max_connections = int(app.config.get("MAX_SOCKET_CONNECTIONS", 96))
         socket_cap_lock.acquire()
         connect_lock_tls.held = True
+        connect_lock_tls.eio_sid = None
+        failed = False
         try:
             for stale_sid, stale_sock in list(eio.sockets.items()):
                 if stale_sock.closed:
@@ -543,10 +559,29 @@ def install_engineio_guard(socketio, app):
             return original_eio_handle_connect(
                 environ, start_response, transport, jsonp_index
             )
+        except WebSocketProtocolError:
+            failed = True
+            if transport == "websocket":
+                return eio._bad_request("Invalid websocket upgrade")
+            raise
+        except BaseException:
+            failed = True
+            raise
         finally:
             if getattr(connect_lock_tls, "held", False):
                 connect_lock_tls.held = False
                 socket_cap_lock.release()
+            eio_sid = getattr(connect_lock_tls, "eio_sid", None)
+            connect_lock_tls.eio_sid = None
+            if eio_sid is not None and (transport == "websocket" or failed):
+                with socket_cap_lock:
+                    still_present = (
+                        eio_sid in eio.sockets or eio_sid in server.environ
+                    )
+                if still_present:
+                    _close_eio_session(
+                        eio, eio_sid, socket_cap_lock, server=server
+                    )
 
     eio._handle_connect = guarded_eio_handle_connect
 
@@ -554,6 +589,7 @@ def install_engineio_guard(socketio, app):
 
     def guarded_eio_connect_handler(sid, environ):
         if getattr(connect_lock_tls, "held", False):
+            connect_lock_tls.eio_sid = sid
             connect_lock_tls.held = False
             socket_cap_lock.release()
         if original_eio_connect_handler is not None:
@@ -583,6 +619,6 @@ def install_engineio_guard(socketio, app):
         if not server.manager.sid_from_eio_sid(
             eio_sid, normalized_ns
         ) and not _has_connected_namespace(server, eio_sid):
-            _close_eio_session(eio, eio_sid, socket_cap_lock)
+            _close_eio_session(eio, eio_sid, socket_cap_lock, server=server)
 
     server._handle_connect = guarded_sio_handle_connect

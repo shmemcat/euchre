@@ -866,3 +866,117 @@ def test_live_websocket_default_namespace_rejection_and_503_cap(app):
     finally:
         server.shutdown()
         thread.join(timeout=3)
+
+
+def _raw_http_get(port, path, headers):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, body
+    finally:
+        conn.close()
+
+
+def test_malformed_websocket_upgrade_returns_400_and_never_leaks_eio_sessions(app):
+    import json
+    import threading
+    import time
+    import simple_websocket
+    from werkzeug.serving import make_server
+
+    app.config["MAX_SOCKET_CONNECTIONS"] = 2
+    sio = app.extensions["socketio"].server
+    eio = sio.eio
+    active = app.extensions["game_active_sockets"]
+    ws_path = "/socket.io/?EIO=4&transport=websocket"
+    polling_path = "/socket.io/?EIO=4&transport=polling"
+
+    # 1. WSGI check: Upgrade: websocket without Connection: Upgrade returns 400 without leaking.
+    wsgi_resp = app.test_client().get(ws_path, headers={"Upgrade": "websocket"})
+    assert wsgi_resp.status_code == 400
+    assert len(eio.sockets) == 0
+    assert len(sio.environ) == 0
+    assert len(active) == 0
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    ws_url = f"ws://127.0.0.1:{port}{ws_path}"
+    try:
+        # 2. Live server: repeated malformed WebSocket GETs missing Connection: Upgrade return 400.
+        for headers in (
+            {"Upgrade": "websocket"},
+            {"Upgrade": "websocket", "Connection": "keep-alive"},
+        ):
+            status, _body = _raw_http_get(port, ws_path, headers)
+            assert status == 400
+            assert len(eio.sockets) == 0
+            assert len(sio.environ) == 0
+            assert len(active) == 0
+
+        # 3. Live server: repeated Upgrade: websocket + Connection: Upgrade without valid
+        #    Sec-WebSocket-* headers return 400 (not 500) and close any newly created EIO session.
+        for headers in (
+            {"Upgrade": "websocket", "Connection": "Upgrade"},
+            {
+                "Upgrade": "websocket",
+                "Connection": "keep-alive, Upgrade",
+                "Sec-WebSocket-Version": "13",
+            },
+            {
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+            {
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Version": "99",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+        ):
+            status, _body = _raw_http_get(port, ws_path, headers)
+            assert status == 400
+            assert len(eio.sockets) == 0
+            assert len(sio.environ) == 0
+            assert len(active) == 0
+
+        # 4. Under MAX_SOCKET_CONNECTIONS=2, subsequent legitimate polling + WebSocket connects succeed.
+        poll_status, poll_body = _raw_http_get(port, polling_path, {})
+        assert poll_status == 200
+        assert poll_body.startswith(b"0")
+        poll_sid = json.loads(poll_body[1:].decode("utf-8"))["sid"]
+        assert len(eio.sockets) == 1
+        assert len(sio.environ) == 1
+
+        ws_client = simple_websocket.Client.connect(ws_url)
+        try:
+            assert ws_client.receive(timeout=3).startswith("0")
+            ws_client.send("40/euchre,")
+            assert ws_client.receive(timeout=3).startswith("40/euchre,")
+            assert len(eio.sockets) == 2
+            assert len(sio.environ) == 2
+        finally:
+            ws_client.close()
+
+        for _ in range(30):
+            if len(eio.sockets) == 1 and len(sio.environ) == 1:
+                break
+            time.sleep(0.02)
+        assert len(eio.sockets) == 1
+        assert len(sio.environ) == 1
+
+        assert _send_eio_packet(app.test_client(), poll_sid, "1").status_code == 200
+        assert len(eio.sockets) == 0
+        assert len(sio.environ) == 0
+        assert len(active) == 0
+    finally:
+        for sid, sock in list(eio.sockets.items()):
+            eio.sockets.pop(sid, None)
+            sock.close(wait=False, abort=True, reason=eio.reason.SERVER_DISCONNECT)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
