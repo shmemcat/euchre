@@ -318,3 +318,45 @@ def test_socketio_buffer_limit_localhost_origins_and_saved_game_rate_limits(app)
         "euchre_stats.saved_guest_lobbies",
     ):
         assert bound.limit_manager.resolve_limits(app, endpoint)
+
+
+def test_remote_accounts_accepts_secure_and_host_session_cookies(monkeypatch):
+    from flask import Flask
+
+    calls = []
+    peer = RemoteAccounts("http://accounts.invalid", "euchre-game", "r" * 40)
+
+    def fake_call(path, data, browser=False):
+        calls.append(path)
+        return {
+            "version": 1,
+            "user": {
+                "id": 7,
+                "username": "Alice",
+                "profile_icon": "crown",
+                "email_verified": True,
+            },
+            "session": {"csrf_token": "tok"},
+            "valid_origin": True,
+            "valid_csrf": True,
+        }
+
+    monkeypatch.setattr(peer, "_call", fake_call)
+
+    probe = Flask(__name__)
+    probe.config["CARDS_COOKIE_SECURE"] = True
+
+    with probe.test_request_context(headers={"Cookie": "__Secure-cards_session=s1"}):
+        assert peer.cookie_user().username == "Alice"
+    with probe.test_request_context(headers={"Cookie": "__Host-cards_session=s2"}):
+        assert peer.cookie_user().username == "Alice"
+    with probe.test_request_context(headers={"Cookie": "cards_session=s3"}):
+        assert peer.cookie_user() is None
+    assert len(calls) == 2
+
+    probe.config["CARDS_COOKIE_NAME"] = "cards_session_3000"
+    with probe.test_request_context(headers={"Cookie": "__Secure-cards_session=s1"}):
+        assert peer.cookie_user() is None
+    with probe.test_request_context(headers={"Cookie": "cards_session_3000=s4"}):
+        assert peer.cookie_user().username == "Alice"
+    assert len(calls) == 3
