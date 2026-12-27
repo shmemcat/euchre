@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
    saved: true,
    entries: [] as SavedEntry[],
    command: vi.fn(),
+   connected: true,
+   session: vi.fn(),
 }));
 
 vi.mock("@/context/AuthContext", () => ({
@@ -27,13 +29,13 @@ vi.mock("@/context/GameContext", () => ({
 vi.mock("@/context/MultiplayerContext", () => ({
    useMultiplayer: () => ({
       lobby: null,
-      connected: true,
+      connected: mocks.connected,
       command: mocks.command,
    }),
 }));
 vi.mock("@/lib/account", () => ({
    accountApiBase: () => "/api/account",
-   createAccountClient: () => ({ session: vi.fn() }),
+   createAccountClient: () => ({ session: mocks.session }),
 }));
 vi.mock("@/lib/savedGame", () => ({
    createSavedGameClient: () => ({
@@ -46,8 +48,11 @@ beforeEach(() => {
    mocks.game = null;
    mocks.saved = true;
    mocks.entries = [];
+   mocks.connected = true;
    mocks.command.mockReset();
    mocks.command.mockResolvedValue({ ok: true });
+   mocks.session.mockReset().mockResolvedValue({ csrf_token: "csrf" });
+   localStorage.clear();
 });
 
 it("uses rotated seat 0 turn and phase checks for multiplayer saved-game status", async () => {
@@ -226,4 +231,61 @@ it("includes an in-progress guest game from memory even when not present in stor
    await waitFor(() => expect(result.current.checking).toBe(false));
    expect(result.current.games).toHaveLength(1);
    expect(result.current.games[0].id).toBe(`bot:${guest.id}`);
+});
+
+it("keeps multiplayer concede enabled while socket is lazily disconnected", async () => {
+   const base = newGame("hard", "Alice");
+   mocks.connected = false;
+   mocks.entries = [
+      {
+         id: "LAZY12",
+         mode: "multiplayer",
+         code: "LAZY12",
+         token: "seat-token",
+         lobby: { status: "playing", seat: 0 },
+         game: { ...base, phase: "playing", turn: 0 },
+      },
+   ];
+
+   const { result } = renderHook(useSavedGames);
+   await waitFor(() => expect(result.current.games).toHaveLength(1));
+   expect(result.current.games[0].concedeDisabled).toBeFalsy();
+});
+
+it("handles empty or non-JSON /saved-lobbies responses cleanly while preserving local guest bot saves", async () => {
+   const guest = newGame("medium", "You");
+   mocks.user = null;
+   localStorage.setItem(
+      "euchre.guest-games.v1",
+      JSON.stringify({ [guest.id]: guest })
+   );
+   localStorage.setItem(
+      "euchre.multiplayer.v1:guest:games",
+      JSON.stringify({ ABC234: { code: "ABC234", token: "tok" } })
+   );
+   const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("", { status: 502 }))
+      .mockResolvedValueOnce(
+         new Response(JSON.stringify({ ok: true }), { status: 200 })
+      );
+
+   try {
+      const { result } = renderHook(useSavedGames);
+      await waitFor(() => expect(result.current.checking).toBe(false));
+      expect(result.current.error).toBe("Couldn’t check your saved lobbies.");
+      expect(result.current.games.map((g) => g.id)).toEqual([
+         `bot:${guest.id}`,
+      ]);
+
+      act(() => result.current.retry());
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(result.current.checking).toBe(false));
+      expect(result.current.error).toBe("Couldn’t check your saved lobbies.");
+      expect(result.current.games.map((g) => g.id)).toEqual([
+         `bot:${guest.id}`,
+      ]);
+   } finally {
+      fetchSpy.mockRestore();
+   }
 });

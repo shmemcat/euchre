@@ -360,3 +360,188 @@ def test_remote_accounts_accepts_secure_and_host_session_cookies(monkeypatch):
     with probe.test_request_context(headers={"Cookie": "cards_session_3000=s4"}):
         assert peer.cookie_user().username == "Alice"
     assert len(calls) == 3
+
+
+def test_gunicorn_conf_uses_gthread_with_configurable_thread_pool(monkeypatch):
+    import importlib.util
+
+    conf_path = Path(__file__).parents[1] / "gunicorn_conf.py"
+
+    def load_conf():
+        spec = importlib.util.spec_from_file_location("euchre_gunicorn_conf", conf_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    monkeypatch.delenv("GUNICORN_THREADS", raising=False)
+    default_conf = load_conf()
+    assert default_conf.worker_class == "gthread"
+    assert default_conf.workers == 1
+    assert default_conf.threads == 128
+
+    monkeypatch.setenv("GUNICORN_THREADS", "160")
+    override_conf = load_conf()
+    assert override_conf.threads == 160
+
+
+def test_socket_connection_cap_enforces_limit_and_releases_slots(
+    app, accounts, existing_user
+):
+    app.config["MAX_SOCKET_CONNECTIONS"] = 2
+    sockets = app.extensions["socketio"]
+    active = app.extensions["game_active_sockets"]
+
+    first = sockets.test_client(
+        app, namespace="/euchre", flask_test_client=accounts, auth={"csrf": CSRF}
+    )
+    second = sockets.test_client(
+        app, namespace="/euchre", flask_test_client=accounts, auth={"csrf": CSRF}
+    )
+    assert first.is_connected("/euchre")
+    assert second.is_connected("/euchre")
+    assert len(active) == 2
+
+    third = sockets.test_client(
+        app, namespace="/euchre", flask_test_client=accounts, auth={"csrf": CSRF}
+    )
+    assert not third.is_connected("/euchre")
+    assert len(active) == 2
+
+    first.disconnect(namespace="/euchre")
+    assert len(active) == 1
+
+    # A rejected handshake (bad CSRF for signed-in user) must not leak a slot.
+    sign_in(accounts)
+    rejected = sockets.test_client(
+        app, namespace="/euchre", flask_test_client=accounts, auth={"csrf": "wrong"}
+    )
+    assert not rejected.is_connected("/euchre")
+    assert len(active) == 1
+
+    fourth = sockets.test_client(
+        app, namespace="/euchre", flask_test_client=accounts, auth={"csrf": CSRF}
+    )
+    assert fourth.is_connected("/euchre")
+    assert len(active) == 2
+
+    second.disconnect(namespace="/euchre")
+    fourth.disconnect(namespace="/euchre")
+    assert len(active) == 0
+
+
+def test_concurrent_socket_events_on_shared_environ_keep_thread_local_identity(
+    app, accounts, existing_user, monkeypatch
+):
+    import threading
+    from flask import request
+    from euchre_server.account_access import accounts as get_accounts, session_user
+    from euchre_server.game_accounts import _prime_identity, game_lock
+
+    sign_in(accounts)
+    session_cookie = accounts.get_cookie("cards_session").value
+    shared_environ = app.test_request_context(
+        headers={"Cookie": f"cards_session={session_cookie}"}
+    ).request.environ
+
+    peer = app.extensions["accounts"]
+    call_count = 0
+    original_call = peer._call
+
+    def counting_call(path, data, browser=False):
+        nonlocal call_count
+        call_count += 1
+        return original_call(path, data, browser=browser)
+
+    monkeypatch.setattr(peer, "_call", counting_call)
+
+    primed = threading.Event()
+    other_finished = threading.Event()
+    errors = []
+    users = []
+
+    def worker_a():
+        try:
+            with app.request_context(shared_environ):
+                user = _prime_identity()
+                primed.set()
+                assert other_finished.wait(timeout=5)
+                with game_lock():
+                    get_accounts().refresh()
+                    users.append(("a", session_user()))
+                assert user is not None
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def worker_b():
+        try:
+            assert primed.wait(timeout=5)
+            with app.request_context(shared_environ):
+                try:
+                    _prime_identity()
+                    with game_lock():
+                        get_accounts().refresh()
+                        users.append(("b", session_user()))
+                finally:
+                    from flask import g
+
+                    g.pop("cards_account_event_primed", None)
+                    g.pop("cards_remote_accounts", None)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        finally:
+            other_finished.set()
+
+    t1 = threading.Thread(target=worker_a)
+    t2 = threading.Thread(target=worker_b)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert not errors, f"Unexpected thread errors: {errors}"
+    assert len(users) == 2
+    assert all(u is not None and u.id == 42 for _, u in users)
+    assert call_count == 2
+    assert "cards.account_event_primed" not in shared_environ
+    assert "cards.remote_accounts" not in shared_environ
+
+
+def test_install_socket_dispatch_calls_zero_arg_connect_handler_once(
+    app, accounts, existing_user
+):
+    sockets = app.extensions["socketio"]
+    connect_calls = []
+    disconnect_calls = []
+
+    @sockets.on("connect", namespace="/probe-zero-arg")
+    def on_connect():
+        connect_calls.append(1)
+
+    @sockets.on("disconnect", namespace="/probe-zero-arg")
+    def on_disconnect():
+        disconnect_calls.append(1)
+
+    client = sockets.test_client(
+        app,
+        namespace="/probe-zero-arg",
+        flask_test_client=accounts,
+        auth={"csrf": CSRF},
+    )
+    assert client.is_connected("/probe-zero-arg")
+    assert len(connect_calls) == 1
+    client.disconnect(namespace="/probe-zero-arg")
+    assert len(disconnect_calls) == 1
+
+
+def test_rate_limit_429_returns_json_error(app):
+    from flask import abort
+
+    @app.get("/_test/trigger-429")
+    def trigger_429():
+        abort(429)
+
+    response = app.test_client().get("/_test/trigger-429")
+    assert response.status_code == 429
+    assert response.is_json
+    assert response.json["code"] == "RATE_LIMITED"
+    assert response.json["error"]

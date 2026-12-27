@@ -5,8 +5,10 @@ import {
    fireEvent,
    waitFor,
 } from "@testing-library/react";
+import { Link, MemoryRouter } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
 import { MultiplayerProvider, useMultiplayer } from "./MultiplayerContext";
+import { MultiplayerPresence } from "@/components/MultiplayerPresence";
 
 const mocks = vi.hoisted(() => ({
    io: vi.fn(),
@@ -77,19 +79,145 @@ beforeEach(() => {
    });
 });
 
-it("does not reconnect an old waiting lobby while the player is on Play", () => {
+it("does not open a socket eagerly on non-multiplayer routes like Play, Home, Rules, or Solo Play", () => {
+   for (const path of [
+      "/",
+      "/play",
+      "/rules",
+      "/game/single-play",
+      "/leaderboard",
+      "/about",
+      "/game/join",
+   ]) {
+      window.history.replaceState(null, "", path);
+      localStorage.setItem(
+         "euchre.multiplayer.v1:guest",
+         JSON.stringify({ code: "ABC234", token: "old-seat" })
+      );
+      const { unmount } = render(
+         <MultiplayerProvider>
+            <Probe />
+         </MultiplayerProvider>
+      );
+      expect(mocks.io).not.toHaveBeenCalled();
+      expect(clients).toHaveLength(0);
+      unmount();
+   }
+});
+
+it("connects lazily on demand from /play for watch/leave/unwatch and disconnects after unwatch", async () => {
    window.history.replaceState(null, "", "/play");
    localStorage.setItem(
       "euchre.multiplayer.v1:guest",
       JSON.stringify({ code: "ABC234", token: "old-seat" })
    );
+   let runCommand!: ReturnType<typeof useMultiplayer>["command"];
+   function ConcedeProbe() {
+      const multi = useMultiplayer();
+      runCommand = multi.command;
+      return <span>{multi.connected ? "Online" : "Offline"}</span>;
+   }
    render(
       <MultiplayerProvider>
-         <Probe />
+         <ConcedeProbe />
       </MultiplayerProvider>
    );
+   expect(mocks.io).not.toHaveBeenCalled();
+
+   let watchPromise!: Promise<unknown>;
+   act(() => {
+      watchPromise = runCommand({
+         type: "watch",
+         code: "ABC234",
+         token: "old-seat",
+      });
+   });
+   expect(clients).toHaveLength(1);
+   await act(async () => {
+      clients[0].ready();
+      await expect(watchPromise).resolves.toEqual({ ok: true });
+   });
+   // On /play, connecting must not auto-emit a duplicate watch for old-seat.
+   expect(clients[0].emit).toHaveBeenCalledTimes(1);
+
+   await act(async () => {
+      await runCommand({ type: "leave", code: "ABC234" });
+      await runCommand({ type: "unwatch", code: "ABC234" });
+   });
+
+   expect(clients[0].emit.mock.calls.map(([, payload]) => payload.type)).toEqual([
+      "watch",
+      "leave",
+      "unwatch",
+   ]);
+   expect(clients[0].disconnect).toHaveBeenCalledOnce();
+});
+
+it("retains a socket while requested (e.g. CreateGame Online) and disconnects when leaving multiplayer routes", async () => {
+   function RetainToggle() {
+      const multi = useMultiplayer();
+      return (
+         <>
+            <span>{multi.connected ? "Online" : "Offline"}</span>
+            <Link to="/game/lobby/ABC234">ToLobby</Link>
+            <Link to="/play">ToPlay</Link>
+         </>
+      );
+   }
+   render(
+      <MemoryRouter initialEntries={["/play"]}>
+         <MultiplayerProvider>
+            <MultiplayerPresence />
+            <RetainToggle />
+         </MultiplayerProvider>
+      </MemoryRouter>
+   );
+   expect(clients).toHaveLength(0);
+
+   fireEvent.click(screen.getByRole("link", { name: "ToLobby" }));
+   expect(clients).toHaveLength(1);
    act(() => clients[0].ready());
-   expect(clients[0].emit).not.toHaveBeenCalled();
+   expect(screen.getByText("Online")).toBeInTheDocument();
+
+   fireEvent.click(screen.getByRole("link", { name: "ToPlay" }));
+   await waitFor(() =>
+      expect(clients[0].emit).toHaveBeenCalledWith(
+         "command",
+         expect.objectContaining({ type: "unwatch", code: "ABC234" }),
+         expect.any(Function)
+      )
+   );
+   await waitFor(() => expect(clients[0].disconnect).toHaveBeenCalledOnce());
+});
+
+it("rejects a pending lazy command when the server refuses with SERVER_BUSY", async () => {
+   window.history.replaceState(null, "", "/play");
+   let runCommand!: ReturnType<typeof useMultiplayer>["command"];
+   function BusyProbe() {
+      const multi = useMultiplayer();
+      runCommand = multi.command;
+      return <span>{multi.error}</span>;
+   }
+   render(
+      <MultiplayerProvider>
+         <BusyProbe />
+      </MultiplayerProvider>
+   );
+   const pending = runCommand({ type: "create", name: "Guest" });
+   expect(clients).toHaveLength(1);
+   clients[0].active = false;
+   act(() =>
+      clients[0].handlers.connect_error({
+         message: "The multiplayer service is busy. Please try again in a moment.",
+         data: { code: "SERVER_BUSY" },
+      })
+   );
+   await expect(pending).rejects.toThrow("busy");
+   expect(
+      screen.getByText(
+         "The multiplayer service is busy. Please try again in a moment."
+      )
+   ).toBeInTheDocument();
 });
 
 it("waits for the account session before opening a multiplayer connection", async () => {

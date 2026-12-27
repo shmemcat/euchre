@@ -20,6 +20,9 @@ export default function CreateGame() {
    const [busy, setBusy] = useState(false);
    const [error, setError] = useState("");
    const multi = useMultiplayer();
+   useEffect(() => {
+      if (gameType === "online") return multi.retain?.();
+   }, [gameType, multi.retain]);
    const checking = !!authLoading || !!gameLoading;
    const create = async () => {
       await start(

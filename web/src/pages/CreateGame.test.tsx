@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
    auth: { user: null as null | { id: string; name: string } },
    hardLevel: "hard" as "hard" | "harder" | "hardest",
    command: vi.fn(),
+   retain: vi.fn(),
+   release: vi.fn(),
    start: vi.fn(),
    concedeGame: vi.fn(),
    game: null as Game | null,
@@ -29,6 +31,7 @@ vi.mock("@/context/MultiplayerContext", () => ({
       resumeCode: mocks.resumeCode,
       lobby: mocks.lobby,
       command: mocks.command,
+      retain: mocks.retain,
    }),
 }));
 vi.mock("@/context/GameContext", () => ({
@@ -44,6 +47,8 @@ beforeEach(() => {
    mocks.auth.user = null;
    mocks.hardLevel = "hard";
    mocks.command.mockReset().mockResolvedValue({ ok: true, code: "ABC234" });
+   mocks.release.mockReset();
+   mocks.retain.mockReset().mockReturnValue(mocks.release);
    mocks.start.mockReset();
    mocks.concedeGame.mockReset();
    mocks.game = null;
@@ -126,6 +131,19 @@ it("does not interrupt creation with a prompt for the lobby being created", asyn
    expect(screen.getByRole("button", { name: "Starting…" })).toBeDisabled();
    await act(async () => finishCreating({ ok: true, code: "ABC234" }));
    expect(screen.getByText("New lobby")).toBeInTheDocument();
+});
+
+it("only retains a multiplayer connection while Online mode is selected", async () => {
+   const user = userEvent.setup();
+   render(page("/game/create"));
+   expect(mocks.retain).not.toHaveBeenCalled();
+   await user.click(screen.getByRole("radio", { name: "Online", exact: true }));
+   expect(mocks.retain).toHaveBeenCalledOnce();
+   expect(mocks.release).not.toHaveBeenCalled();
+   await user.click(
+      screen.getByRole("radio", { name: "Versus Bots", exact: true })
+   );
+   expect(mocks.release).toHaveBeenCalledOnce();
 });
 
 function setOnlineSession(

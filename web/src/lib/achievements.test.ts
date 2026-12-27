@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
    ACHIEVEMENTS,
    HOLIDAY_IDS,
    calendarAchievements,
    computeAchievements,
    easterDate,
+   loadAchievements,
    settingsAchievements,
    type AchievementResult,
 } from "./achievements";
@@ -413,5 +414,32 @@ describe("Game and card evidence", () => {
       delete old.completedTricks;
       delete old.upCard;
       expect(evidence([old]).unlocks).not.toContain("jackpot");
+   });
+   it("handles empty or malformed responses cleanly when loading achievements", async () => {
+      vi.stubEnv("VITE_ACCOUNT_API_URL", "/api/account");
+      const fetchSpy = vi
+         .spyOn(globalThis, "fetch")
+         .mockResolvedValueOnce(new Response("", { status: 502 }))
+         .mockResolvedValueOnce(
+            new Response("<html>504 Gateway Timeout</html>", { status: 504 })
+         )
+         .mockResolvedValueOnce(
+            new Response(JSON.stringify({ results: "bad" }), { status: 200 })
+         );
+      try {
+         await expect(loadAchievements("alice")).rejects.toThrow(
+            "Your achievements couldn’t be loaded."
+         );
+         await expect(loadAchievements("alice")).rejects.toThrow(
+            "Your achievements couldn’t be loaded."
+         );
+         await expect(loadAchievements("alice")).rejects.toThrow(
+            "Your achievements couldn’t be loaded."
+         );
+         expect(fetchSpy).toHaveBeenCalledTimes(3);
+      } finally {
+         fetchSpy.mockRestore();
+         vi.unstubAllEnvs();
+      }
    });
 });

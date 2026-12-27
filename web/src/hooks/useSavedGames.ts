@@ -43,6 +43,7 @@ export function useSavedGames() {
       void (async () => {
          const base = accountApiBase();
          let entries: SavedEntry[] = [];
+         let lobbyError = "";
          if (user && base)
             entries = await createSavedGameClient(base).list(user.id);
          else {
@@ -63,27 +64,36 @@ export function useSavedGames() {
                Record<string, { code: string; token: string }>
             >(`euchre.multiplayer.v1:${owner}:games`, {});
             if (Object.keys(known).length && base) {
-               const session = await createAccountClient(base).session();
-               const response = await fetch(
-                  `${gameApiBase(base)}/saved-lobbies`,
-                  {
-                     method: "POST",
-                     credentials: "include",
-                     headers: {
-                        "Content-Type": "application/json",
-                        "X-CSRF-Token": session.csrf_token,
-                     },
-                     body: JSON.stringify({
-                        memberships: Object.values(known).slice(-100),
-                     }),
-                  }
-               );
-               const data = await response.json();
-               if (!response.ok)
-                  throw new Error(
-                     data.error || "Couldn’t check your saved lobbies."
+               try {
+                  const session = await createAccountClient(base).session();
+                  const response = await fetch(
+                     `${gameApiBase(base)}/saved-lobbies`,
+                     {
+                        method: "POST",
+                        credentials: "include",
+                        headers: {
+                           "Content-Type": "application/json",
+                           "X-CSRF-Token": session.csrf_token,
+                        },
+                        body: JSON.stringify({
+                           memberships: Object.values(known).slice(-100),
+                        }),
+                     }
                   );
-               entries.push(...data.games);
+                  const data = await response.json().catch(() => null);
+                  if (!response.ok || !Array.isArray(data?.games))
+                     throw new Error(
+                        typeof data?.error === "string" && data.error
+                           ? data.error
+                           : "Couldn’t check your saved lobbies."
+                     );
+                  entries.push(...data.games);
+               } catch (e) {
+                  lobbyError =
+                     e instanceof Error && e.message
+                        ? e.message
+                        : "Couldn’t check your saved lobbies.";
+               }
             }
          }
          if (
@@ -101,7 +111,10 @@ export function useSavedGames() {
                scores: game.scores,
             });
          }
-         if (alive) setLookup({ owner, entries });
+         if (alive) {
+            setLookup({ owner, entries });
+            if (lobbyError) setError(lobbyError);
+         }
       })()
          .catch((e) => {
             if (alive) setError(e.message);
@@ -150,7 +163,6 @@ export function useSavedGames() {
             ? "Your turn"
             : "Waiting for players",
       multiplayer: entry.mode === "multiplayer",
-      concedeDisabled: entry.mode === "multiplayer" && !multi.connected,
       concedeMessage:
          entry.mode === "bot"
             ? "Concede this bot game? Your other games stay saved."

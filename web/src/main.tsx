@@ -1,5 +1,6 @@
 import { MotionProvider } from "./components/MotionProvider";
 import { syncMotionPreference } from "./lib/motionPreference";
+import { registerServiceWorker } from "./lib/serviceWorker";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
@@ -37,18 +38,8 @@ async function start() {
    syncMotionPreference();
    window.addEventListener("storage", syncMotionPreference);
 
-   if (
-      import.meta.env.MODE !== "test" &&
-      "serviceWorker" in navigator &&
-      window.isSecureContext
-   ) {
-      window.addEventListener("load", () => {
-         navigator.serviceWorker
-            .register(`${import.meta.env.BASE_URL}sw.js`, {
-               scope: import.meta.env.BASE_URL,
-            })
-            .catch(() => {});
-      });
+   if (import.meta.env.MODE !== "test") {
+      registerServiceWorker(import.meta.env.BASE_URL);
    }
 
    ReactDOM.createRoot(document.getElementById("root")!).render(

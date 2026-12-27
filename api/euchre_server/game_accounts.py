@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import copy
 from datetime import datetime
 from functools import wraps
+import inspect
 import json
 import secrets
 import sys
@@ -170,12 +171,17 @@ def _finalize_euchre_cleanup(effects):
     user_id, cleaned_tables, all_tokens = effects
     socketio = current_app.extensions.get("socketio")
     identities = current_app.extensions.get("game_socket_identities", {})
+    active_sockets = current_app.extensions.get("game_active_sockets")
+    socket_cap_lock = current_app.extensions.get("game_socket_cap_lock")
     for sid, client in list(mp._clients.items()):
         if client.get("userId") == user_id or (
             client.get("token") and client.get("token") in all_tokens
         ):
             mp._clients.pop(sid, None)
             identities.pop((mp.NS, sid), None)
+            if active_sockets is not None and socket_cap_lock is not None:
+                with socket_cap_lock:
+                    active_sockets.discard((mp.NS, sid))
             if socketio:
                 socketio.server.disconnect(sid, namespace=mp.NS)
     publish = current_app.extensions.get("euchre_publish_table")
@@ -241,7 +247,7 @@ def _prime_identity():
     from euchre_server.account_access import accounts
 
     port = accounts()
-    request.environ.pop("cards.account_event_primed", None)
+    g.pop("cards_account_event_primed", None)
     port.refresh()
     user = port.cookie_user()
     token = request.headers.get("Authorization", "")
@@ -249,7 +255,7 @@ def _prime_identity():
         user = port.legacy_user(token[7:].strip())
     if not user and request.args.get("auth_token"):
         user = port.legacy_user(request.args["auth_token"])
-    request.environ["cards.account_event_primed"] = True
+    g.cards_account_event_primed = True
     if user:
         g.current_user = user
     return user
@@ -312,6 +318,8 @@ def install_runtime(app):
     app.extensions["game_account_gate"] = GameGate()
     app.extensions["remote_accounts_enabled"] = True
     app.extensions["game_socket_identities"] = {}
+    app.extensions["game_active_sockets"] = set()
+    app.extensions["game_socket_cap_lock"] = threading.Lock()
     register_private_game_api(app)
 
     @app.before_request
@@ -338,17 +346,17 @@ def install_runtime(app):
         }:
             gate = app.extensions["game_account_gate"]
             gate.__enter__()
-            request.environ["cards.game_gate"] = gate
+            g.cards_game_gate = gate
             if user and is_deleted(user.id):
                 return jsonify(error="Your account is no longer available."), 401
 
     @app.teardown_request
     def finish(error):
-        gate = request.environ.pop("cards.game_gate", None)
+        gate = g.pop("cards_game_gate", None)
         if gate:
             gate.__exit__(None, None, None)
-        request.environ.pop("cards.account_event_primed", None)
-        request.environ.pop("cards.remote_accounts", None)
+        g.pop("cards_account_event_primed", None)
+        g.pop("cards_remote_accounts", None)
 
 
 def install_socket_dispatch(socketio):
@@ -358,14 +366,54 @@ def install_socket_dispatch(socketio):
         decorate = original(event, namespace=namespace, **options)
 
         def register(handler):
+            accepts_positional = True
+            if event in ("connect", "disconnect"):
+                try:
+                    sig = inspect.signature(handler)
+                    accepts_positional = any(
+                        p.kind
+                        in (
+                            inspect.Parameter.POSITIONAL_ONLY,
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                            inspect.Parameter.VAR_POSITIONAL,
+                        )
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_positional = True
+
             @wraps(handler)
             def wrapped(*args, **kwargs):
                 identities = current_app.extensions["game_socket_identities"]
+                active_sockets = current_app.extensions["game_active_sockets"]
+                socket_cap_lock = current_app.extensions["game_socket_cap_lock"]
                 key = (namespace, request.sid)
+                call_args = args if accepts_positional else ()
                 if event == "disconnect":
+                    with socket_cap_lock:
+                        active_sockets.discard(key)
                     with game_lock():
                         identities.pop(key, None)
-                        return handler(*args, **kwargs)
+                        return handler(*call_args, **kwargs)
+                reserved = False
+                accepted = False
+                if event == "connect":
+                    max_connections = int(
+                        current_app.config.get("MAX_SOCKET_CONNECTIONS", 96)
+                    )
+                    with socket_cap_lock:
+                        if (
+                            key not in active_sockets
+                            and len(active_sockets) >= max_connections
+                        ):
+                            from socketio.exceptions import ConnectionRefusedError
+
+                            raise ConnectionRefusedError(
+                                "The multiplayer service is busy. Please try again in a moment.",
+                                {"code": "SERVER_BUSY"},
+                            )
+                        active_sockets.add(key)
+                        reserved = True
                 try:
                     from euchre_server.schema import schema_ready
 
@@ -382,7 +430,7 @@ def install_socket_dispatch(socketio):
                         and identities[key] is None
                     )
                     if known_guest:
-                        request.environ["cards.remote_accounts"] = {
+                        g.cards_remote_accounts = {
                             "session": {
                                 "user": None,
                                 "session": None,
@@ -390,7 +438,7 @@ def install_socket_dispatch(socketio):
                                 "valid_csrf": False,
                             }
                         }
-                        request.environ["cards.account_event_primed"] = True
+                        g.cards_account_event_primed = True
                     user = None if known_guest else _prime_identity()
                     db.session.rollback()
                     with game_lock():
@@ -413,13 +461,17 @@ def install_socket_dispatch(socketio):
                                 "ok": False,
                                 "error": "Your account changed. Sign in again to rejoin this table.",
                             }
-                        result = handler(*args, **kwargs)
+                        result = handler(*call_args, **kwargs)
                         if event == "connect" and result is not False:
                             identities[key] = user.id if user else None
+                            accepted = True
                         return result
                 finally:
-                    request.environ.pop("cards.account_event_primed", None)
-                    request.environ.pop("cards.remote_accounts", None)
+                    if reserved and not accepted:
+                        with socket_cap_lock:
+                            active_sockets.discard(key)
+                    g.pop("cards_account_event_primed", None)
+                    g.pop("cards_remote_accounts", None)
 
             return decorate(wrapped)
 

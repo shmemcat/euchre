@@ -571,13 +571,17 @@ export async function loadAchievements(
       cache: "no-store",
       signal,
    });
-   const data = await response.json();
+   const data = await response.json().catch(() => null);
    if (
       !response.ok ||
-      !Array.isArray(data.results) ||
-      !Array.isArray(data.unlocks)
+      !Array.isArray(data?.results) ||
+      !Array.isArray(data?.unlocks)
    )
-      throw new Error("Your achievements couldn’t be loaded.");
+      throw new Error(
+         typeof data?.error === "string" && data.error
+            ? data.error
+            : "Your achievements couldn’t be loaded."
+      );
    // Local results may be waiting for upload; server copies restore other devices.
    const results = [
       ...new Map(

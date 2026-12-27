@@ -70,3 +70,28 @@ it("only accepts a valid newer game in a conflict response", async () => {
       createSavedGameClient("/api/account", fetcher).save("alice", game, 2)
    ).rejects.toBeInstanceOf(SaveConflict);
 });
+
+it("handles empty or non-JSON proxy error responses when listing saved games", async () => {
+   for (const bad of [
+      new Response("", { status: 502 }),
+      new Response("<html>504 Gateway Timeout</html>", {
+         status: 504,
+         headers: { "Content-Type": "text/html" },
+      }),
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+   ]) {
+      const fetcher = vi.fn(async (input: RequestInfo | URL) =>
+         String(input).endsWith("/session")
+            ? new Response(
+                 JSON.stringify({
+                    user: { id: "alice", name: "Alice" },
+                    csrf_token: "csrf",
+                 })
+              )
+            : bad
+      );
+      await expect(
+         createSavedGameClient("/api/account", fetcher).list("alice")
+      ).rejects.toThrow("Couldn’t load your saved games.");
+   }
+});

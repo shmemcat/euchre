@@ -59,9 +59,13 @@ export function createSavedGameClient(
             cache: "no-store",
             headers: { "X-Euchre-User": userId },
          });
-         const data = await response.json();
-         if (!response.ok || !Array.isArray(data.games))
-            throw new Error(data.error || "Couldn’t load your saved games.");
+         const data = await response.json().catch(() => null);
+         if (!response.ok || !Array.isArray(data?.games))
+            throw new Error(
+               typeof data?.error === "string" && data.error
+                  ? data.error
+                  : "Couldn’t load your saved games."
+            );
          return data.games;
       },
       async load(userId: string, gameId?: string) {
