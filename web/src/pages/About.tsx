@@ -41,9 +41,13 @@ export default function About() {
                   <a className="link" href="https://cards.shmem.dev/golf/">
                      Golf
                   </a>
-                  , and{" "}
+                  ,{" "}
                   <a className="link" href="https://cards.shmem.dev/hand-and-foot/">
                      Hand and Foot
+                  </a>
+                  , and{" "}
+                  <a className="link" href="https://cards.shmem.dev/blackjack/">
+                     Blackjack
                   </a>
                   . Find the code on{" "}
                   <a
