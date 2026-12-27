@@ -2,6 +2,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestMusicPlayback } from "./musicPlayback";
 import { installMusicLocks } from "@/test/musicLocks";
 
+const originalUserAgentData = Object.getOwnPropertyDescriptor(
+   navigator,
+   "userAgentData"
+);
+const originalUserAgent = Object.getOwnPropertyDescriptor(
+   navigator,
+   "userAgent"
+);
+function restoreNavigatorProperty(
+   name: "userAgentData" | "userAgent",
+   descriptor: PropertyDescriptor | undefined
+) {
+   if (descriptor) {
+      Object.defineProperty(navigator, name, descriptor);
+   } else {
+      delete (navigator as unknown as Record<string, unknown>)[name];
+   }
+}
 let cleanups: (() => void)[];
 const flush = async () => {
    for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -20,6 +38,8 @@ afterEach(async () => {
    await flush();
    vi.restoreAllMocks();
    vi.unstubAllGlobals();
+   restoreNavigatorProperty("userAgentData", originalUserAgentData);
+   restoreNavigatorProperty("userAgent", originalUserAgent);
 });
 
 describe("Exclusive music playback", () => {
@@ -117,5 +137,95 @@ describe("Exclusive music playback", () => {
       requestPlayback(owner);
       await flush();
       expect(owner).toHaveBeenCalledWith(true);
+   });
+
+   it("keeps playing when hidden on desktop", () => {
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      const owner = vi.fn();
+      requestPlayback(owner);
+      expect(owner.mock.calls).toEqual([[true]]);
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(owner.mock.calls).toEqual([[true]]);
+   });
+
+   it("pauses when hidden and resumes when visible on mobile devices", async () => {
+      Object.defineProperty(navigator, "userAgentData", {
+         value: { mobile: true },
+         configurable: true,
+      });
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      const owner = vi.fn();
+      requestPlayback(owner);
+      expect(owner.mock.calls).toEqual([[true]]);
+
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(owner.mock.calls).toEqual([[true], [false]]);
+      await flush();
+
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(owner.mock.calls).toEqual([[true], [false], [true]]);
+   });
+
+   it("releases the shared lock while backgrounded on mobile and starts only when visible", async () => {
+      vi.stubGlobal(
+         "matchMedia",
+         vi.fn((query: string) => ({
+            matches:
+               query === "(pointer: coarse)" || query === "(hover: none)",
+         }))
+      );
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      const owner = vi.fn();
+      requestPlayback(owner);
+      expect(owner).not.toHaveBeenCalled();
+
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(owner.mock.calls).toEqual([[true]]);
+
+      let lockAcquiredByOther = false;
+      void navigator.locks.request("cards.background-music.v1", {}, () => {
+         lockAcquiredByOther = true;
+      });
+      expect(lockAcquiredByOther).toBe(false);
+
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flush();
+      expect(owner.mock.calls).toEqual([[true], [false]]);
+      expect(lockAcquiredByOther).toBe(true);
+   });
+
+   it("detects mobile devices via userAgent fallback", async () => {
+      Object.defineProperty(navigator, "userAgent", {
+         value: "Mozilla/5.0 (Linux; Android 14; Pixel 8)",
+         configurable: true,
+      });
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      const owner = vi.fn();
+      requestPlayback(owner);
+      expect(owner.mock.calls).toEqual([[true]]);
+
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(owner.mock.calls).toEqual([[true], [false]]);
+      await flush();
+
+      hidden.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(owner.mock.calls).toEqual([[true], [false], [true]]);
+   });
+
+   it("does not leak mobile navigator overrides into subsequent desktop tests", () => {
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      const owner = vi.fn();
+      requestPlayback(owner);
+      expect(owner.mock.calls).toEqual([[true]]);
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(owner.mock.calls).toEqual([[true]]);
    });
 });
