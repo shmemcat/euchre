@@ -105,10 +105,14 @@ def create_app(config=None, *, accounts=None):
     if isinstance(origins, str):
         origins = [origin.strip() for origin in origins.split(",") if origin.strip()]
     CORS(app, origins=origins)
-    from euchre_server.game_accounts import install_runtime, install_socket_dispatch
+    from euchre_server.game_accounts import (
+        install_engineio_guard,
+        install_runtime,
+        install_socket_dispatch,
+    )
     from euchre_server.account_http import protect_cookie_requests
     from euchre_server.euchre_routes import euchre_bp
-    from euchre_server.euchre_multiplayer import register_euchre_socket
+    from euchre_server.euchre_multiplayer import NS, register_euchre_socket
 
     install_runtime(app)
     app.register_blueprint(euchre_bp)
@@ -124,8 +128,10 @@ def create_app(config=None, *, accounts=None):
         cors_allowed_origins=origins,
         async_mode="threading",
         max_http_buffer_size=32 * 1024,
+        namespaces=[NS],
     )
     install_socket_dispatch(socketio)
+    install_engineio_guard(socketio, app)
     register_euchre_socket(socketio, app)
     from euchre_server.storage_cleanup import register_maintenance
     register_maintenance(app, socketio)

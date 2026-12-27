@@ -545,3 +545,324 @@ def test_rate_limit_429_returns_json_error(app):
     assert response.is_json
     assert response.json["code"] == "RATE_LIMITED"
     assert response.json["error"]
+
+
+def _open_eio_polling_session(http_client, headers=None):
+    import json
+
+    resp = http_client.get(
+        "/socket.io/?EIO=4&transport=polling",
+        headers=headers or {},
+    )
+    if resp.status_code != 200:
+        return resp, None
+    payload = resp.get_data(as_text=True)
+    assert payload.startswith("0"), payload
+    return resp, json.loads(payload[1:])["sid"]
+
+
+def _send_eio_packet(http_client, sid, data, headers=None):
+    return http_client.post(
+        f"/socket.io/?EIO=4&transport=polling&sid={sid}",
+        data=data,
+        headers=headers or {},
+    )
+
+
+def test_socket_dispatch_guest_identity_lookup_is_atomic(app, accounts):
+    class RacingIdentities(dict):
+        def __contains__(self, key):
+            found = super().__contains__(key)
+            if found:
+                # Simulate concurrent disconnect/delete-user popping the key
+                # between a non-atomic `key in d` check and `d[key]`.
+                self.pop(key, None)
+            return found
+
+    racing = RacingIdentities()
+    app.extensions["game_socket_identities"] = racing
+    sockets = app.extensions["socketio"]
+    guest = sockets.test_client(
+        app, namespace="/euchre", flask_test_client=accounts, auth={"csrf": CSRF}
+    )
+    assert guest.is_connected("/euchre")
+    assert len(racing) == 1
+
+    reply = guest.emit(
+        "command",
+        {"type": "create", "name": "Guest"},
+        namespace="/euchre",
+        callback=True,
+    )
+    assert reply["ok"] is True
+    assert len(racing) == 1
+
+    # Also verify a key popped before the event does not raise KeyError.
+    racing.clear()
+    reply_after_pop = guest.emit(
+        "command",
+        {"type": "unwatch"},
+        namespace="/euchre",
+        callback=True,
+    )
+    assert reply_after_pop["ok"] is True
+    guest.disconnect(namespace="/euchre")
+
+
+def test_default_and_unknown_namespaces_are_rejected_and_close_eio_session(
+    app, accounts
+):
+    sockets = app.extensions["socketio"]
+    eio = sockets.server.eio
+    active = app.extensions["game_active_sockets"]
+
+    assert sockets.server.namespaces == ["/euchre"]
+    root_test_client = sockets.test_client(
+        app, namespace="/", flask_test_client=accounts, auth={"csrf": CSRF}
+    )
+    assert not root_test_client.is_connected("/")
+    assert len(active) == 0
+
+    http_client = app.test_client()
+    for packet_body in ("40", "40/unknown,"):
+        resp, eio_sid = _open_eio_polling_session(http_client)
+        assert resp.status_code == 200
+        assert eio_sid in eio.sockets
+
+        post_resp = _send_eio_packet(http_client, eio_sid, packet_body)
+        assert post_resp.status_code == 200
+        assert eio_sid not in eio.sockets
+        assert len(eio.sockets) == 0
+        assert len(active) == 0
+
+    # A rejected `/` probe on an eio_sid already connected to `/euchre` must not
+    # tear down the valid `/euchre` Engine.IO session.
+    resp, valid_sid = _open_eio_polling_session(http_client)
+    assert resp.status_code == 200
+    assert _send_eio_packet(http_client, valid_sid, "40/euchre,").status_code == 200
+    assert valid_sid in eio.sockets
+    assert sockets.server.manager.sid_from_eio_sid(valid_sid, "/euchre") is not None
+
+    assert _send_eio_packet(http_client, valid_sid, "40").status_code == 200
+    assert sockets.server.manager.sid_from_eio_sid(valid_sid, "/") is None
+    assert sockets.server.manager.sid_from_eio_sid(valid_sid, "/euchre") is not None
+    assert valid_sid in eio.sockets
+
+    assert _send_eio_packet(http_client, valid_sid, "1").status_code == 200
+    assert valid_sid not in eio.sockets
+    assert len(active) == 0
+
+    # Batched polling POST: rejected `/` followed by `/euchre` must not raise
+    # KeyError or leak a zombie sid in `server.manager.rooms['/euchre']`.
+    logged_errors = []
+    original_logger_exception = eio.logger.exception
+    eio.logger.exception = lambda *args, **kwargs: logged_errors.append(args)
+    try:
+        resp, batched_sid = _open_eio_polling_session(http_client)
+        assert resp.status_code == 200
+        assert batched_sid in eio.sockets
+        batched_resp = _send_eio_packet(http_client, batched_sid, "40\x1e40/euchre,")
+        assert batched_resp.status_code == 200
+    finally:
+        eio.logger.exception = original_logger_exception
+    assert not logged_errors
+    assert batched_sid not in eio.sockets
+    assert batched_sid not in sockets.server.environ
+    assert sockets.server.manager.sid_from_eio_sid(batched_sid, "/euchre") is None
+    assert len(eio.sockets) == 0
+    assert len(active) == 0
+
+
+def test_rejected_euchre_connect_closes_underlying_eio_session(
+    app, accounts, existing_user
+):
+    sockets = app.extensions["socketio"]
+    eio = sockets.server.eio
+    active = app.extensions["game_active_sockets"]
+
+    # 1. Signed-in user with invalid CSRF on /euchre.
+    sign_in(accounts)
+    resp, sid_bad_csrf = _open_eio_polling_session(accounts)
+    assert resp.status_code == 200
+    assert sid_bad_csrf in eio.sockets
+    assert (
+        _send_eio_packet(
+            accounts, sid_bad_csrf, '40/euchre,{"csrf":"wrong"}'
+        ).status_code
+        == 200
+    )
+    assert sid_bad_csrf not in eio.sockets
+    assert len(eio.sockets) == 0
+    assert len(active) == 0
+
+    # 2. Untrusted Origin header on /euchre (allowed by Engine.IO wildcard/bypass
+    # or tested directly via rejected origin check).
+    guest_client = app.test_client()
+    resp, sid_bad_origin = _open_eio_polling_session(
+        guest_client, headers={"Origin": "http://localhost:3002"}
+    )
+    assert resp.status_code == 200
+    assert sid_bad_origin in eio.sockets
+    # Force an untrusted Origin into the handshake environ for the /euchre guard.
+    sockets.server.environ[sid_bad_origin]["HTTP_ORIGIN"] = "https://evil.example"
+    assert (
+        _send_eio_packet(guest_client, sid_bad_origin, "40/euchre,").status_code == 200
+    )
+    assert sid_bad_origin not in eio.sockets
+    assert len(eio.sockets) == 0
+    assert len(active) == 0
+
+    # 3. Capacity rejection inside /euchre connect closes the Engine.IO session.
+    app.config["MAX_SOCKET_CONNECTIONS"] = 1
+    resp, sid_cap = _open_eio_polling_session(guest_client)
+    assert resp.status_code == 200
+    assert sid_cap in eio.sockets
+    app.config["MAX_SOCKET_CONNECTIONS"] = 0
+    assert _send_eio_packet(guest_client, sid_cap, "40/euchre,").status_code == 200
+    assert sid_cap not in eio.sockets
+    assert len(eio.sockets) == 0
+    assert len(active) == 0
+
+
+def test_engineio_handshakes_are_capped_at_max_socket_connections(app):
+    import threading
+
+    app.config["MAX_SOCKET_CONNECTIONS"] = 2
+    sockets = app.extensions["socketio"]
+    eio = sockets.server.eio
+    http_client = app.test_client()
+
+    resp1, sid1 = _open_eio_polling_session(http_client)
+    resp2, sid2 = _open_eio_polling_session(http_client)
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+    assert len(eio.sockets) == 2
+
+    # Excess polling handshake gets HTTP 503 without allocating a session.
+    resp3, sid3 = _open_eio_polling_session(http_client)
+    assert resp3.status_code == 503
+    assert sid3 is None
+    assert resp3.is_json
+    assert resp3.json["code"] == "SERVER_BUSY"
+    assert len(eio.sockets) == 2
+
+    # Excess direct WebSocket upgrade also gets HTTP 503 before upgrading.
+    ws_resp = http_client.get(
+        "/socket.io/?EIO=4&transport=websocket",
+        headers={"Upgrade": "websocket", "Connection": "Upgrade"},
+    )
+    assert ws_resp.status_code == 503
+    assert ws_resp.is_json
+    assert ws_resp.json["code"] == "SERVER_BUSY"
+    assert len(eio.sockets) == 2
+
+    # Closing one Engine.IO session immediately frees a slot.
+    assert _send_eio_packet(http_client, sid1, "1").status_code == 200
+    assert len(eio.sockets) == 1
+    resp4, sid4 = _open_eio_polling_session(http_client)
+    assert resp4.status_code == 200
+    assert len(eio.sockets) == 2
+
+    assert _send_eio_packet(http_client, sid2, "1").status_code == 200
+    assert _send_eio_packet(http_client, sid4, "1").status_code == 200
+    assert len(eio.sockets) == 0
+
+    # Concurrent burst behind a barrier must accept exactly MAX_SOCKET_CONNECTIONS.
+    barrier = threading.Barrier(8)
+    statuses = []
+    sids = []
+    errors = []
+    results_lock = threading.Lock()
+
+    def worker():
+        client = app.test_client()
+        try:
+            barrier.wait(timeout=5)
+            resp, sid = _open_eio_polling_session(client)
+            with results_lock:
+                statuses.append(resp.status_code)
+                if sid:
+                    sids.append(sid)
+        except BaseException as exc:  # pragma: no cover
+            with results_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert not errors
+    assert statuses.count(200) == 2
+    assert statuses.count(503) == 6
+    assert len(eio.sockets) == 2
+
+    for sid in sids:
+        assert _send_eio_packet(http_client, sid, "1").status_code == 200
+    assert len(eio.sockets) == 0
+
+
+def test_live_websocket_default_namespace_rejection_and_503_cap(app):
+    import threading
+    import time
+    import simple_websocket
+    from werkzeug.serving import make_server
+
+    app.config["MAX_SOCKET_CONNECTIONS"] = 1
+    eio = app.extensions["socketio"].server.eio
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Connecting to default `/` over live WebSocket receives CONNECT_ERROR + CLOSE
+        # and closes the underlying Engine.IO session.
+        ws_root = simple_websocket.Client.connect(
+            f"ws://127.0.0.1:{port}/socket.io/?EIO=4&transport=websocket"
+        )
+        assert ws_root.receive(timeout=3).startswith("0")
+        ws_root.send("40")
+        frames = []
+        for _ in range(5):
+            try:
+                frame = ws_root.receive(timeout=2)
+                if frame is None:
+                    break
+                frames.append(frame)
+            except simple_websocket.ConnectionClosed:
+                break
+        assert any(frame.startswith("44") for frame in frames), frames
+        for _ in range(30):
+            if len(eio.sockets) == 0:
+                break
+            time.sleep(0.02)
+        assert len(eio.sockets) == 0
+
+        # Valid `/euchre` WebSocket occupies the single slot; a 2nd WS upgrade gets HTTP 503.
+        ws_euchre = simple_websocket.Client.connect(
+            f"ws://127.0.0.1:{port}/socket.io/?EIO=4&transport=websocket"
+        )
+        try:
+            assert ws_euchre.receive(timeout=3).startswith("0")
+            ws_euchre.send("40/euchre,")
+            assert ws_euchre.receive(timeout=3).startswith("40/euchre,")
+            assert len(eio.sockets) == 1
+
+            with pytest.raises(simple_websocket.ConnectionError) as exc_info:
+                simple_websocket.Client.connect(
+                    f"ws://127.0.0.1:{port}/socket.io/?EIO=4&transport=websocket"
+                )
+            assert exc_info.value.status_code == 503
+            assert len(eio.sockets) == 1
+        finally:
+            ws_euchre.close()
+
+        for _ in range(30):
+            if len(eio.sockets) == 0:
+                break
+            time.sleep(0.02)
+        assert len(eio.sockets) == 0
+    finally:
+        server.shutdown()
+        thread.join(timeout=3)

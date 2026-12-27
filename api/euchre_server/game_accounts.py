@@ -17,6 +17,7 @@ from euchre_server.account_contracts import AccountsUnavailable
 from euchre_server.time_utils import utcnow
 
 metadata = MetaData()
+_MISSING = object()
 receipts = {
     "euchre": Table(
         "euchre_account_deletions",
@@ -426,8 +427,7 @@ def install_socket_dispatch(socketio):
                     db.session.rollback()
                     known_guest = (
                         event != "connect"
-                        and key in identities
-                        and identities[key] is None
+                        and identities.get(key, _MISSING) is None
                     )
                     if known_guest:
                         g.cards_remote_accounts = {
@@ -478,3 +478,111 @@ def install_socket_dispatch(socketio):
         return register
 
     socketio.on = on
+
+
+def _has_connected_namespace(server, eio_sid):
+    for namespace in list(server.manager.get_namespaces()):
+        if server.manager.sid_from_eio_sid(eio_sid, namespace):
+            return True
+    return False
+
+
+def _close_eio_session(eio, eio_sid, socket_cap_lock):
+    with socket_cap_lock:
+        eio_socket = eio.sockets.pop(eio_sid, None)
+    if eio_socket is not None:
+        eio_socket.close(
+            wait=False,
+            abort=False,
+            reason=eio.reason.SERVER_DISCONNECT,
+        )
+
+
+def install_engineio_guard(socketio, app):
+    server = socketio.server
+    eio = server.eio
+    active_sockets = app.extensions["game_active_sockets"]
+    socket_cap_lock = app.extensions["game_socket_cap_lock"]
+    connect_lock_tls = threading.local()
+
+    original_eio_handle_connect = eio._handle_connect
+
+    def guarded_eio_handle_connect(
+        environ, start_response, transport, jsonp_index=None
+    ):
+        max_connections = int(app.config.get("MAX_SOCKET_CONNECTIONS", 96))
+        socket_cap_lock.acquire()
+        connect_lock_tls.held = True
+        try:
+            for stale_sid, stale_sock in list(eio.sockets.items()):
+                if stale_sock.closed:
+                    eio.sockets.pop(stale_sid, None)
+            active_eio = sum(
+                1
+                for sock in list(eio.sockets.values())
+                if not sock.closed and not sock.closing
+            )
+            test_only_sessions = set()
+            for ns, sid in active_sockets:
+                eio_sid = server.manager.eio_sid_from_sid(sid, ns)
+                if eio_sid is None or eio_sid not in eio.sockets:
+                    test_only_sessions.add(eio_sid or (ns, sid))
+            if active_eio + len(test_only_sessions) >= max_connections:
+                connect_lock_tls.held = False
+                socket_cap_lock.release()
+                return {
+                    "status": "503 SERVICE UNAVAILABLE",
+                    "headers": [("Content-Type", "application/json")],
+                    "response": json.dumps(
+                        {
+                            "error": "The multiplayer service is busy. Please try again in a moment.",
+                            "code": "SERVER_BUSY",
+                        }
+                    ).encode("utf-8"),
+                }
+            return original_eio_handle_connect(
+                environ, start_response, transport, jsonp_index
+            )
+        finally:
+            if getattr(connect_lock_tls, "held", False):
+                connect_lock_tls.held = False
+                socket_cap_lock.release()
+
+    eio._handle_connect = guarded_eio_handle_connect
+
+    original_eio_connect_handler = eio.handlers.get("connect")
+
+    def guarded_eio_connect_handler(sid, environ):
+        if getattr(connect_lock_tls, "held", False):
+            connect_lock_tls.held = False
+            socket_cap_lock.release()
+        if original_eio_connect_handler is not None:
+            return original_eio_connect_handler(sid, environ)
+        return None
+
+    eio.on("connect", guarded_eio_connect_handler)
+
+    original_eio_disconnect_handler = eio.handlers.get("disconnect")
+
+    def guarded_eio_disconnect_handler(sid, reason=None):
+        with socket_cap_lock:
+            eio.sockets.pop(sid, None)
+        if original_eio_disconnect_handler is not None:
+            return original_eio_disconnect_handler(sid, reason)
+        return None
+
+    eio.on("disconnect", guarded_eio_disconnect_handler)
+
+    original_sio_handle_connect = server._handle_connect
+
+    def guarded_sio_handle_connect(eio_sid, namespace, data):
+        if eio_sid not in server.environ:
+            return
+        normalized_ns = namespace or "/"
+        original_sio_handle_connect(eio_sid, namespace, data)
+        if not server.manager.sid_from_eio_sid(
+            eio_sid, normalized_ns
+        ) and not _has_connected_namespace(server, eio_sid):
+            _close_eio_session(eio, eio_sid, socket_cap_lock)
+
+    server._handle_connect = guarded_sio_handle_connect
