@@ -22,6 +22,17 @@ function isMultiplayerRoute(pathname: string) {
    return MULTIPLAYER_ROUTE_RE.test(pathname);
 }
 
+export type SpectatorUser = {
+   name: string;
+   icon: string;
+   you: boolean;
+};
+
+export type SpectatorSummary = {
+   users: SpectatorUser[];
+   guestCount: number;
+};
+
 export type Lobby = {
    code: string;
    status: "waiting" | "playing" | "finished" | "closed";
@@ -55,6 +66,7 @@ export type Lobby = {
    defaultDifficulty?: "hard" | "harder" | "hardest";
    idleWarning?: boolean;
    removedReason?: "idle" | "disconnected" | null;
+   spectators?: SpectatorSummary;
 };
 type Reply = { ok: boolean; error?: string; code?: string; token?: string };
 type Command = {

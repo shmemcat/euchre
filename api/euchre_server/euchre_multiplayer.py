@@ -291,7 +291,45 @@ def action_is_current(table, token, data):
     return revision == table["revision"]
 
 
-def public(table, token):
+def spectators_for(table, viewer_user_id=None):
+    if table.get("status") not in ("playing", "finished"):
+        return dict(users=[], guestCount=0)
+    seated_user_ids = {
+        s["userId"]
+        for s in table["seats"]
+        if s and s.get("token") and not s.get("bot") and s.get("userId") is not None
+    }
+    by_user = {}
+    guest_principals = set()
+    guest_anonymous = 0
+    for client in _clients.values():
+        if client.get("code") != table["code"]:
+            continue
+        if seat_for(table, client.get("token")) is not None:
+            continue
+        uid = client.get("userId")
+        if uid is not None:
+            if uid in seated_user_ids:
+                continue
+            by_user[uid] = dict(
+                name=client.get("name") or "Player",
+                icon=client.get("icon") or "user",
+                you=viewer_user_id is not None and uid == viewer_user_id,
+            )
+        else:
+            principal = client.get("principal")
+            if principal:
+                guest_principals.add(principal)
+            else:
+                guest_anonymous += 1
+    users = sorted(
+        by_user.values(),
+        key=lambda u: (not u["you"], u["name"].casefold(), u["name"]),
+    )
+    return dict(users=users, guestCount=len(guest_principals) + guest_anonymous)
+
+
+def public(table, token, viewer_user_id=None):
     mine = seat_for(table, token)
     seats = []
     for i, s in enumerate(table["seats"]):
@@ -348,6 +386,7 @@ def public(table, token):
             ),
             None,
         ),
+        spectators=spectators_for(table, viewer_user_id),
     )
 
 
@@ -688,7 +727,12 @@ def register_euchre_socket(socketio, app):
             raise
 
     def release_presence(code, token):
-        if not code or not token:
+        if not code:
+            return
+        if not token:
+            previous = _tables.get(code)
+            if previous and previous.get("status") in ("playing", "finished"):
+                broadcast(previous)
             return
         schedule_lobby_disconnect(code, token)
         if not connected(token):
@@ -705,7 +749,7 @@ def register_euchre_socket(socketio, app):
                 socketio.emit(
                     "state",
                     dict(
-                        lobby=public(table, client.get("token")),
+                        lobby=public(table, client.get("token"), client.get("userId")),
                         game=game_view(table, client.get("token")),
                     ),
                     to=sid,
@@ -859,8 +903,10 @@ def register_euchre_socket(socketio, app):
     @socketio.on("disconnect", namespace=NS)
     def disconnect(reason=None):
         client = _clients.pop(request.sid, None)
-        if client and client.get("token"):
-            with _lock:
+        if not client or not client.get("code"):
+            return
+        with _lock:
+            if client.get("token"):
                 try:
                     table = get_table(client["code"])
                     schedule_lobby_disconnect(table["code"], client.get("token"))
@@ -868,6 +914,10 @@ def register_euchre_socket(socketio, app):
                     broadcast(table)
                 except ValueError:
                     pass
+            else:
+                table = _tables.get(client["code"])
+                if table and table.get("status") in ("playing", "finished"):
+                    broadcast(table)
 
     @socketio.on("command", namespace=NS)
     def command(data):
@@ -885,6 +935,8 @@ def register_euchre_socket(socketio, app):
                         raise ValueError(
                             "Your account changed. Sign in again to rejoin this table."
                         )
+                    client["name"] = user.username
+                    client["icon"] = user.profile_icon or "user"
                 now = time.time()
                 client["events"] = [t for t in client["events"] if now - t < 10]
                 if len(client["events"]) >= 50:
@@ -1088,13 +1140,17 @@ def register_euchre_socket(socketio, app):
                     if mutated:
                         changed(table)
                     else:
-                        if (s is not None and not was_connected) or previous_disconnected:
+                        if (
+                            (s is not None and not was_connected)
+                            or previous_disconnected
+                            or (s is None and table["status"] in ("playing", "finished"))
+                        ):
                             broadcast(table)
                         else:
                             socketio.emit(
                                 "state",
                                 dict(
-                                    lobby=public(table, token),
+                                    lobby=public(table, token, client.get("userId")),
                                     game=game_view(table, token),
                                 ),
                                 to=request.sid,

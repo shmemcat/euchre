@@ -175,10 +175,13 @@ def _finalize_euchre_cleanup(effects):
     identities = current_app.extensions.get("game_socket_identities", {})
     active_sockets = current_app.extensions.get("game_active_sockets")
     socket_cap_lock = current_app.extensions.get("game_socket_cap_lock")
+    spectated_codes = set()
     for sid, client in list(mp._clients.items()):
         if client.get("userId") == user_id or (
             client.get("token") and client.get("token") in all_tokens
         ):
+            if client.get("code") and not client.get("token"):
+                spectated_codes.add(client["code"])
             mp._clients.pop(sid, None)
             identities.pop((mp.NS, sid), None)
             if active_sockets is not None and socket_cap_lock is not None:
@@ -187,7 +190,9 @@ def _finalize_euchre_cleanup(effects):
             if socketio:
                 socketio.server.disconnect(sid, namespace=mp.NS)
     publish = current_app.extensions.get("euchre_publish_table")
+    cleaned_codes = set()
     for code, snapshot, tokens in cleaned_tables:
+        cleaned_codes.add(code)
         for token in tokens:
             mp._disconnections.pop(token, None)
             mp.cancel_idle(token)
@@ -199,6 +204,11 @@ def _finalize_euchre_cleanup(effects):
             mp._tables[code] = snapshot
         if publish:
             publish(snapshot)
+    if publish:
+        for code in spectated_codes - cleaned_codes:
+            table = mp._tables.get(code)
+            if table and table.get("status") in ("playing", "finished"):
+                publish(table)
 
 
 def _cleanup_euchre(user_id, *, defer_effects=False):

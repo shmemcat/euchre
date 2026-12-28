@@ -2505,3 +2505,158 @@ def test_bot_job_reschedules_atomically_and_skips_ghost_timer_when_cancelled(
     assert code not in mp._jobs
     assert tasks == []
     assert mp.get_table(code)["status"] == "closed"
+
+
+def test_spectator_presence_broadcasts_profiles_guests_dedupe_and_preserves_invariants(
+    app, tables, accounts
+):
+    from tests.account_fixtures import add_profile
+
+    connect, tasks, mp = tables
+    add_profile(app, 101, "HostUser", icon="crown")
+    add_profile(app, 102, "bobby", icon="dragon")
+    add_profile(app, 103, "Alice", icon="cat")
+    add_profile(app, 104, "WatcherTwo", icon="owl")
+
+    sign_in(accounts, "HostUser")
+    host = connect(accounts)
+    created = cmd(host, "create")
+    code = created["code"]
+    # Waiting lobby always reports empty spectators.
+    assert state(host)["lobby"]["spectators"] == {"users": [], "guestCount": 0}
+
+    assert cmd(host, "start", difficulty="easy")["ok"]
+    table = mp.get_table(code)
+    assert state(host)["lobby"]["spectators"] == {"users": [], "guestCount": 0}
+    before = copy.deepcopy(table)
+    rev_before = table["revision"]
+    tasks.clear()
+
+    # Signed-in spectator Alice joins -> live broadcast with profile icon & per-viewer `you`, no userId leak.
+    alice_http = app.test_client()
+    sign_in(alice_http, "Alice")
+    alice = connect(alice_http)
+    assert cmd(alice, "watch", code=code)["ok"]
+
+    host_view = state(host)
+    alice_view = state(alice)
+    assert "userId" not in json.dumps(host_view)
+    assert "userId" not in json.dumps(alice_view)
+    assert host_view["lobby"]["spectators"] == {
+        "users": [{"name": "Alice", "icon": "cat", "you": False}],
+        "guestCount": 0,
+    }
+    assert alice_view["lobby"]["spectators"] == {
+        "users": [{"name": "Alice", "icon": "cat", "you": True}],
+        "guestCount": 0,
+    }
+    assert table == before
+    assert table["revision"] == rev_before
+    assert not tasks
+
+    # Multi-tab dedupe for signed-in spectator Alice.
+    alice_tab2 = connect(alice_http)
+    assert cmd(alice_tab2, "watch", code=code)["ok"]
+    assert state(host)["lobby"]["spectators"] == {
+        "users": [{"name": "Alice", "icon": "cat", "you": False}],
+        "guestCount": 0,
+    }
+
+    # Second signed-in spectator Bobby joins -> `you` first, then case-insensitive name sort.
+    bobby_http = app.test_client()
+    sign_in(bobby_http, "bobby")
+    bobby = connect(bobby_http)
+    assert cmd(bobby, "watch", code=code)["ok"]
+    assert state(host)["lobby"]["spectators"] == {
+        "users": [
+            {"name": "Alice", "icon": "cat", "you": False},
+            {"name": "bobby", "icon": "dragon", "you": False},
+        ],
+        "guestCount": 0,
+    }
+    assert state(bobby)["lobby"]["spectators"] == {
+        "users": [
+            {"name": "bobby", "icon": "dragon", "you": True},
+            {"name": "Alice", "icon": "cat", "you": False},
+        ],
+        "guestCount": 0,
+    }
+
+    # Guest spectators: two tabs sharing one guest cookie dedupe to 1, plus a second distinct guest -> 2.
+    guest1_http = app.test_client()
+    guest1_http.set_cookie("euchre_server_game_guest", "a" * 32)
+    guest1_a = connect(guest1_http)
+    guest1_b = connect(guest1_http)
+    guest2 = connect()
+    assert cmd(guest1_a, "watch", code=code)["ok"]
+    assert cmd(guest1_b, "watch", code=code)["ok"]
+    assert cmd(guest2, "watch", code=code)["ok"]
+    assert state(host)["lobby"]["spectators"]["guestCount"] == 2
+    assert table == before
+    assert table["revision"] == rev_before
+
+    # Profile icon/name refresh on signed-in command updates spectator display.
+    from euchre_server.account_contracts import AccountIdentity
+
+    app.extensions["accounts"].profiles[102] = AccountIdentity(
+        102, "BobUpdated", "star", True
+    )
+    assert cmd(bobby, "watch", code=code)["ok"]
+    assert state(host)["lobby"]["spectators"]["users"] == [
+        {"name": "Alice", "icon": "cat", "you": False},
+        {"name": "BobUpdated", "icon": "star", "you": False},
+    ]
+
+    # Seated signed-in player watching on another socket never appears as a spectator.
+    host_tab2 = connect(accounts)
+    assert cmd(host_tab2, "watch", code=code)["ok"]
+    assert [u["name"] for u in state(host_tab2)["lobby"]["spectators"]["users"]] == [
+        "Alice",
+        "BobUpdated",
+    ]
+
+    # Guest unwatch broadcasts decremented count immediately.
+    assert cmd(guest2, "unwatch", code=code)["ok"]
+    assert state(host)["lobby"]["spectators"]["guestCount"] == 1
+
+    # Spectator disconnect broadcasts removal immediately without scheduling lobby timers.
+    tasks.clear()
+    bobby.disconnect(namespace=mp.NS)
+    assert not tasks
+    assert state(host)["lobby"]["spectators"] == {
+        "users": [{"name": "Alice", "icon": "cat", "you": False}],
+        "guestCount": 1,
+    }
+
+    # Switching a spectator to a second live table broadcasts updates to both tables.
+    host2 = connect()
+    code2 = cmd(host2, "create", name="Host Two")["code"]
+    assert cmd(host2, "start", difficulty="easy")["ok"]
+    assert state(host2)["lobby"]["spectators"] == {"users": [], "guestCount": 0}
+
+    assert cmd(alice, "watch", code=code2)["ok"]
+    assert cmd(alice_tab2, "watch", code=code2)["ok"]
+    assert state(host)["lobby"]["spectators"] == {"users": [], "guestCount": 1}
+    assert state(host2)["lobby"]["spectators"] == {
+        "users": [{"name": "Alice", "icon": "cat", "you": False}],
+        "guestCount": 0,
+    }
+
+    # Creating a new lobby while spectating broadcasts removal from the spectated table.
+    assert cmd(guest1_a, "create", name="New Host")["ok"]
+    assert cmd(guest1_b, "create", name="New Host 2")["ok"]
+    assert state(host)["lobby"]["spectators"] == {"users": [], "guestCount": 0}
+
+    # Deleting a signed-in spectator's account broadcasts their removal from the spectated table.
+    watcher_http = app.test_client()
+    sign_in(watcher_http, "WatcherTwo")
+    watcher = connect(watcher_http)
+    assert cmd(watcher, "watch", code=code2)["ok"]
+    assert len(state(host2)["lobby"]["spectators"]["users"]) == 2
+    assert post(watcher_http, "delete").status_code == 200
+    assert state(host2)["lobby"]["spectators"] == {
+        "users": [{"name": "Alice", "icon": "cat", "you": False}],
+        "guestCount": 0,
+    }
+    assert table == before
+    assert table["revision"] == rev_before

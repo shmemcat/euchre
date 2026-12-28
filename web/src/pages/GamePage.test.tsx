@@ -1536,3 +1536,113 @@ describe("Quiet Table game controls", () => {
       ).not.toBeInTheDocument();
    });
 });
+
+describe("SpectatorsBox integration in GamePage", () => {
+   function stubViewport(mobile: boolean) {
+      vi.stubGlobal(
+         "matchMedia",
+         vi.fn(() => ({
+            matches: mobile,
+            media: "(max-width: 768px)",
+            onchange: null,
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+         }))
+      );
+   }
+
+   const onlineBase = (): Omit<OnlineGame, "game"> => ({
+      act: takeAction,
+      saved: true,
+      error: "",
+      isHost: false,
+      disabled: false,
+      onRematch: vi.fn(),
+      onLobby: vi.fn(),
+      onLeave: vi.fn(),
+   });
+
+   it("stays hidden in solo games and when no spectators are watching", () => {
+      stubViewport(false);
+      const solo = board(fixture());
+      expect(
+         solo.container.querySelector(".spectators-box")
+      ).not.toBeInTheDocument();
+      solo.unmount();
+
+      const emptyOnline = board(fixture(), {
+         ...onlineBase(),
+         spectators: { users: [], guestCount: 0 },
+      });
+      expect(
+         emptyOnline.container.querySelector(".spectators-box")
+      ).not.toBeInTheDocument();
+   });
+
+   it("stays hidden on mobile viewports even when spectators are watching", () => {
+      stubViewport(true);
+      const view = board(fixture(), {
+         ...onlineBase(),
+         spectators: {
+            users: [{ name: "Alice", icon: "cat", you: false }],
+            guestCount: 1,
+         },
+      });
+      expect(
+         view.container.querySelector(".spectators-box")
+      ).not.toBeInTheDocument();
+   });
+
+   it("stays mutually exclusive with MatchInfo and does not pause gameplay", () => {
+      stubViewport(false);
+      board(fixture(), {
+         ...onlineBase(),
+         spectators: {
+            users: [{ name: "Alice", icon: "cat", you: false }],
+            guestCount: 1,
+         },
+      });
+      const specTrigger = screen.getByRole("button", {
+         name: "2 spectators watching",
+      });
+      const matchTrigger = screen.getByRole("button", {
+         name: "Match details",
+      });
+
+      fireEvent.click(specTrigger);
+      expect(
+         screen.getByRole("region", { name: "Watching (2)" })
+      ).toBeVisible();
+      expect(screen.getByRole("main")).toHaveAttribute(
+         "data-opening-paused",
+         "false"
+      );
+
+      fireEvent.click(matchTrigger);
+      expect(
+         screen.getByRole("region", { name: "Match details" })
+      ).toBeVisible();
+      expect(
+         screen.queryByRole("region", { name: "Watching (2)" })
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("main")).toHaveAttribute(
+         "data-opening-paused",
+         "true"
+      );
+
+      fireEvent.click(specTrigger);
+      expect(
+         screen.getByRole("region", { name: "Watching (2)" })
+      ).toBeVisible();
+      expect(
+         screen.queryByRole("region", { name: "Match details" })
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole("main")).toHaveAttribute(
+         "data-opening-paused",
+         "false"
+      );
+   });
+});

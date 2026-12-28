@@ -128,6 +128,7 @@ export default function MultiplayerGame() {
                      : ""),
                isHost: lobby.isHost,
                spectating,
+               spectators: lobby.spectators,
                disabled: busy || !multi.connected,
                onRematch: () => send({ type: "play_again" }),
                onLobby: () => send({ type: "rematch" }),

@@ -12,6 +12,8 @@ import { EuchreLogo } from "@/components/EuchreLogo";
 import { Modal } from "@/components/Modal";
 import { Tooltip } from "@/components/Tooltip";
 import { MatchInfo } from "@/components/MatchInfo";
+import { SpectatorsBox } from "@/components/SpectatorsBox";
+import type { SpectatorSummary } from "@/context/MultiplayerContext";
 import { TeamScoreboard } from "@/components/TeamScoreboard";
 import { Trick } from "@/components/Trick";
 import { Kitty } from "@/components/Kitty";
@@ -81,6 +83,7 @@ function hint(game: Game): string {
 
 export type OnlineGame = {
    spectating?: boolean;
+   spectators?: SpectatorSummary;
    game: Game;
    act: (action: Action) => void;
    saved: boolean;
@@ -112,8 +115,17 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
    const sound = useSound();
    const [alone, setAlone] = useState(false);
    const [info, setInfo] = useState(false);
+   const [spectatorsOpen, setSpectatorsOpen] = useState(false);
    const [leaving, setLeaving] = useState(false);
    const paused = info || leaving;
+   const handleInfoOpenChange = (next: boolean) => {
+      setInfo(next);
+      if (next) setSpectatorsOpen(false);
+   };
+   const handleSpectatorsOpenChange = (next: boolean) => {
+      setSpectatorsOpen(next);
+      if (next) setInfo(false);
+   };
    const singleOpening = useOpeningSequence(
       online || restoring ? null : currentGame,
       apply,
@@ -521,19 +533,28 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
                <div className="play-board">
                   <div className="game-top-row">
                      {seat(2)}
-                     <MatchInfo
-                        game={game}
-                        open={info}
-                        onOpenChange={setInfo}
-                        leaveDisabled={!spectating && online?.disabled}
-                        leaveLabel={spectating ? "Stop Watching" : !online && !over ? "Concede" : "Leave Game"}
-                        onLeave={() => {
-                           setInfo(false);
-                           if (online) online.onLeave();
-                           else if (over) navigate("/play");
-                           else setLeaving(true);
-                        }}
-                     />
+                     <div className="top-right-controls">
+                        {online && (
+                           <SpectatorsBox
+                              spectators={online.spectators}
+                              open={spectatorsOpen}
+                              onOpenChange={handleSpectatorsOpenChange}
+                           />
+                        )}
+                        <MatchInfo
+                           game={game}
+                           open={info}
+                           onOpenChange={handleInfoOpenChange}
+                           leaveDisabled={!spectating && online?.disabled}
+                           leaveLabel={spectating ? "Stop Watching" : !online && !over ? "Concede" : "Leave Game"}
+                           onLeave={() => {
+                              setInfo(false);
+                              if (online) online.onLeave();
+                              else if (over) navigate("/play");
+                              else setLeaving(true);
+                           }}
+                        />
+                     </div>
                   </div>
                   <div className="game-table">
                      {opening.step?.kind === "alone" && (
