@@ -138,7 +138,7 @@ export default function MultiplayerGame() {
                },
             }}
          />
-         {leaving && !finished && (
+         {leaving && !finished && !spectating && (
             <Modal title="Leave the game?" onClose={() => setLeaving(false)}>
                <p>
                   A bot will take your seat. Only finished games count toward

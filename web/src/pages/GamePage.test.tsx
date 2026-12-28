@@ -398,6 +398,47 @@ describe("Multiplayer game end", () => {
          expect(onLeave).not.toHaveBeenCalled();
       }
    );
+
+   it("shows only Stop Watching without Leave Lobby or host-waiting copy for spectators on game_over", () => {
+      const onLeave = vi.fn();
+      board(
+         fixture({
+            phase: "game_over",
+            spectating: true,
+            scores: [10, 6],
+            teamNames: ["Team 1", "Team 2"],
+            hands: Array.from({ length: 4 }, () => []) as unknown as Game["hands"],
+         }),
+         {
+            spectating: true,
+            act: vi.fn(),
+            saved: true,
+            error: "",
+            isHost: false,
+            disabled: false,
+            onRematch: vi.fn(),
+            onLobby: vi.fn(),
+            onLeave,
+         }
+      );
+      const dialog = within(screen.getByRole("dialog"));
+      expect(
+         dialog.getByRole("heading", { name: "Game Complete" })
+      ).toBeInTheDocument();
+      expect(
+         dialog.queryByRole("button", { name: "Leave Lobby" })
+      ).not.toBeInTheDocument();
+      expect(dialog.queryByText(/Waiting for host/i)).not.toBeInTheDocument();
+      expect(
+         dialog.queryByText(/Your host can start another game/i)
+      ).not.toBeInTheDocument();
+      const stopWatching = dialog.getByRole("button", {
+         name: "Stop Watching",
+      });
+      expect(stopWatching).toBeEnabled();
+      fireEvent.click(stopWatching);
+      expect(onLeave).toHaveBeenCalledOnce();
+   });
 });
 
 describe("Multiplayer opening animations", () => {
@@ -1645,4 +1686,43 @@ describe("SpectatorsBox integration in GamePage", () => {
          "false"
       );
    });
+
+   it.each(["round_complete", "game_over"] as const)(
+      "closes SpectatorsBox when %s modal opens so Escape does not steal focus",
+      (nextPhase) => {
+         stubViewport(false);
+         const initial = fixture({ phase: "playing", trump: "s", maker: 0 });
+         const view = board(initial, {
+            ...onlineBase(),
+            spectators: {
+               users: [{ name: "Alice", icon: "cat", you: false }],
+               guestCount: 1,
+            },
+         });
+         const specTrigger = screen.getByRole("button", {
+            name: "2 spectators watching",
+         });
+         fireEvent.click(specTrigger);
+         expect(
+            screen.getByRole("region", { name: "Watching (2)" })
+         ).toBeVisible();
+
+         view.update({
+            ...initial,
+            phase: nextPhase,
+            scores: nextPhase === "game_over" ? [10, 4] : [2, 0],
+            message: nextPhase === "game_over" ? "Game Complete" : "Hand Complete",
+         });
+
+         expect(
+            screen.queryByRole("region", { name: "Watching (2)" })
+         ).not.toBeInTheDocument();
+         expect(specTrigger).toHaveAttribute("aria-expanded", "false");
+         const dialog = screen.getByRole("dialog");
+         expect(dialog).toBeVisible();
+
+         fireEvent.keyDown(document, { key: "Escape" });
+         expect(specTrigger).not.toHaveFocus();
+      }
+   );
 });

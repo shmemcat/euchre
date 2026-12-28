@@ -251,7 +251,7 @@
 
 :global(html[data-theme="dark"]) .tooltipCard {
    background: var(--mediumpink);
-   border-color: var(--roundsummarydividers);
+   border-color: var(--infopillborder);
    color: var(--text);
 }
 

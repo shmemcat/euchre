@@ -1,8 +1,37 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it } from "vitest";
 import { AchievementBadge } from "./AchievementBadge";
 import { computeAchievements } from "@/lib/achievements";
+
+it("uses a visible dark-mode border variable on achievement tooltip cards", () => {
+   const stylesDir = path.resolve(__dirname, "../styles");
+   const achievementsCss = readFileSync(
+      path.join(stylesDir, "achievements.module.css"),
+      "utf8"
+   );
+   const baseCss = readFileSync(path.join(stylesDir, "base_style.css"), "utf8");
+   const darkTooltipBlock = achievementsCss.match(
+      /:global\(html\[data-theme="dark"\]\)\s+\.tooltipCard\s*\{([^}]*)\}/
+   )?.[1];
+   expect(darkTooltipBlock).toBeTruthy();
+   const bgVar = darkTooltipBlock?.match(/background:\s*var\((--[^)]+)\)/)?.[1];
+   const borderVar = darkTooltipBlock?.match(
+      /border-color:\s*var\((--[^)]+)\)/
+   )?.[1];
+   expect(bgVar).toBe("--mediumpink");
+   expect(borderVar).toBeTruthy();
+   expect(borderVar).not.toBe("--roundsummarydividers");
+
+   const darkBaseBlock = baseCss.match(/\[data-theme="dark"\]\s*\{([^}]*)\}/)?.[1];
+   expect(darkBaseBlock).toBeTruthy();
+   const resolveToken = (token: string) =>
+      darkBaseBlock?.match(new RegExp(`${token}:\\s*([^;]+);`))?.[1]?.trim();
+   expect(resolveToken(borderVar!)).toBeTruthy();
+   expect(resolveToken(borderVar!)).not.toBe(resolveToken(bgVar!));
+});
 
 it("hides a locked secret's name, icon and requirement, including its tooltip", async () => {
    const user = userEvent.setup();

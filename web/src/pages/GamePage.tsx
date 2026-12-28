@@ -138,6 +138,11 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
       spectating || (online?.disabled ?? false)
    );
    const game = online ? multiplayerOpening.game : restoring ? null : currentGame;
+   const summaryModalOpen =
+      game?.phase === "game_over" || game?.phase === "round_complete";
+   useEffect(() => {
+      if (summaryModalOpen || leaving) setSpectatorsOpen(false);
+   }, [summaryModalOpen, leaving]);
    const opening = online ? multiplayerOpening : singleOpening;
    const act = opening.perform;
    const boardRef = useRef<HTMLElement>(null);
@@ -537,7 +542,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
                         {online && (
                            <SpectatorsBox
                               spectators={online.spectators}
-                              open={spectatorsOpen}
+                              open={spectatorsOpen && !summary && !leaving}
                               onOpenChange={handleSpectatorsOpenChange}
                            />
                         )}
@@ -882,7 +887,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
                      </tbody>
                   </table>
                )}
-               {over && online && (
+               {over && online && !spectating && (
                   <div className="game-complete-status">
                      <p className="game-complete-status-title" role="status">
                         {online.isHost ? "Keep playing?" : "Waiting for host"}
@@ -990,9 +995,9 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
                      </Button>
                   )}
                </div>
-               {over && (
+               {over && (!spectating || error) && (
                   <div className="game-complete-footer">
-                     {online && (
+                     {online && !spectating && (
                         <Button
                            name="Leave Lobby"
                            disabled={online.disabled}

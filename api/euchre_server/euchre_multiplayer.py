@@ -1355,6 +1355,7 @@ def register_euchre_socket(socketio, app):
                         )
                     start_match(table, table["difficulty"])
                 elif kind == "leave":
+                    was_waiting = table["status"] == "waiting"
                     if table["status"] == "playing" and index is not None:
                         s = table["seats"][index]
                         s.pop("token", None)
@@ -1367,11 +1368,26 @@ def register_euchre_socket(socketio, app):
                         table["seats"][index] = None
                     else:
                         table["unseated"].pop(token, None)
-                    for c in _clients.values():
+                    departed_clients = []
+                    for sid, c in list(_clients.items()):
                         if c.get("token") == token:
-                            c["token"] = None
+                            departed_clients.append((sid, c.get("userId")))
+                            c.update(code=None, token=None)
                     captains(table)
                     migrate_host(table)
+                    changed(table)
+                    if was_waiting:
+                        for sid, viewer_user_id in departed_clients:
+                            socketio.emit(
+                                "state",
+                                dict(
+                                    lobby=public(table, None, viewer_user_id),
+                                    game=game_view(table, None),
+                                ),
+                                to=sid,
+                                namespace=NS,
+                            )
+                    return dict(ok=True)
                 elif kind == "close":
                     if not is_host or table["status"] == "playing":
                         raise ValueError("Only the host can close a waiting lobby.")

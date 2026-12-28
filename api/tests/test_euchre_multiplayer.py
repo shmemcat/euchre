@@ -2660,3 +2660,178 @@ def test_spectator_presence_broadcasts_profiles_guests_dedupe_and_preserves_inva
     }
     assert table == before
     assert table["revision"] == rev_before
+
+
+def test_wsgi_polling_handshake_issues_guest_cookie_and_deduplicates_multi_tab_spectators(
+    tables, app
+):
+    connect, _, mp = tables
+    sio = app.extensions["socketio"].server
+    eio = sio.eio
+    host = connect()
+    code = cmd(host, "create", name="Host")["code"]
+    assert cmd(host, "start", difficulty="easy")["ok"]
+    host.get_received(mp.NS)
+
+    def open_polling(http_client):
+        resp = http_client.get("/socket.io/?EIO=4&transport=polling")
+        assert resp.status_code == 200
+        payload = resp.get_data(as_text=True)
+        assert payload.startswith("0"), payload
+        return resp, json.loads(payload[1:])["sid"]
+
+    def post_eio(http_client, eio_sid, packet):
+        resp = http_client.post(
+            f"/socket.io/?EIO=4&transport=polling&sid={eio_sid}", data=packet
+        )
+        assert resp.status_code == 200
+        return resp
+
+    browser1 = app.test_client()
+    browser2 = app.test_client()
+    open_sessions = []
+    try:
+        # Tab 1 opens a real WSGI polling handshake without any pre-set cookie.
+        resp1, sid1 = open_polling(browser1)
+        open_sessions.append((browser1, sid1))
+        cookies1 = resp1.headers.getlist("Set-Cookie")
+        assert len(cookies1) == 1
+        assert cookies1[0].startswith("euchre_server_game_guest=")
+        assert "HttpOnly" in cookies1[0]
+        assert "SameSite=Lax" in cookies1[0]
+        assert "Path=/" in cookies1[0]
+        key1 = cookies1[0].split("=", 1)[1].split(";", 1)[0]
+        assert len(key1) == 32
+
+        post_eio(browser1, sid1, "40/euchre,")
+        sio_sid1 = sio.manager.sid_from_eio_sid(sid1, mp.NS)
+        assert sio_sid1 is not None
+        assert mp._clients[sio_sid1]["principal"] == f"guest:{key1}"
+        post_eio(
+            browser1,
+            sid1,
+            f'42/euchre,0["command",{{"type":"watch","code":"{code}"}}]',
+        )
+        assert state(host)["lobby"]["spectators"] == {
+            "users": [],
+            "guestCount": 1,
+        }
+
+        # Tab 2 in the same browser shares the cookie jar and receives no duplicate Set-Cookie.
+        resp2, sid2 = open_polling(browser1)
+        open_sessions.append((browser1, sid2))
+        assert resp2.headers.getlist("Set-Cookie") == []
+        post_eio(browser1, sid2, "40/euchre,")
+        sio_sid2 = sio.manager.sid_from_eio_sid(sid2, mp.NS)
+        assert sio_sid2 is not None
+        assert mp._clients[sio_sid2]["principal"] == f"guest:{key1}"
+        post_eio(
+            browser1,
+            sid2,
+            f'42/euchre,0["command",{{"type":"watch","code":"{code}"}}]',
+        )
+        assert state(host)["lobby"]["spectators"] == {
+            "users": [],
+            "guestCount": 1,
+        }
+
+        # A second browser receives a distinct guest cookie and increments guestCount to 2.
+        resp3, sid3 = open_polling(browser2)
+        open_sessions.append((browser2, sid3))
+        cookies3 = resp3.headers.getlist("Set-Cookie")
+        assert len(cookies3) == 1
+        key2 = cookies3[0].split("=", 1)[1].split(";", 1)[0]
+        assert len(key2) == 32 and key2 != key1
+        post_eio(browser2, sid3, "40/euchre,")
+        post_eio(
+            browser2,
+            sid3,
+            f'42/euchre,0["command",{{"type":"watch","code":"{code}"}}]',
+        )
+        assert state(host)["lobby"]["spectators"] == {
+            "users": [],
+            "guestCount": 2,
+        }
+
+        # Rejected 503 handshakes must not emit Set-Cookie.
+        previous_cap = app.config["MAX_SOCKET_CONNECTIONS"]
+        app.config["MAX_SOCKET_CONNECTIONS"] = 0
+        try:
+            rejected = app.test_client().get("/socket.io/?EIO=4&transport=polling")
+            assert rejected.status_code == 503
+            assert rejected.headers.getlist("Set-Cookie") == []
+        finally:
+            app.config["MAX_SOCKET_CONNECTIONS"] = previous_cap
+    finally:
+        for http_client, eio_sid in open_sessions:
+            if eio_sid in eio.sockets:
+                http_client.post(
+                    f"/socket.io/?EIO=4&transport=polling&sid={eio_sid}", data="1"
+                )
+        assert len(eio.sockets) == 0
+
+
+@pytest.mark.parametrize("target_status", ["playing", "finished"])
+def test_leaving_playing_or_finished_table_detaches_socket_and_never_broadcasts_as_spectator(
+    tables, app, accounts, existing_user, target_status
+):
+    from tests.account_fixtures import add_profile
+
+    connect, _, mp = tables
+    add_profile(app, 101, "Bob", icon="dog")
+    add_profile(app, 102, "Carol", icon="cat")
+    sign_in(accounts)
+    bob_http = app.test_client()
+    sign_in(bob_http, "Bob")
+    carol_http = app.test_client()
+    sign_in(carol_http, "Carol")
+
+    alice = connect(accounts)
+    bob = connect(bob_http)
+    bob_tab2 = connect(bob_http)
+    carol = connect(carol_http)
+
+    code = cmd(alice, "create")["code"]
+    join(bob, code, 1)
+    join(carol, code, 2)
+    assert cmd(alice, "start", difficulty="easy")["ok"]
+    assert cmd(bob_tab2, "watch", code=code)["ok"]
+
+    table = mp.get_table(code)
+    if target_status == "finished":
+        table["game"].update(
+            phase="game_over",
+            scores=[10, 4],
+            finishedAt=datetime.now(timezone.utc).isoformat(),
+        )
+        mp.record_results(table)
+        mp.save(table)
+
+    alice.get_received(mp.NS)
+    carol.get_received(mp.NS)
+    bob.get_received(mp.NS)
+    bob_tab2.get_received(mp.NS)
+
+    assert cmd(bob, "leave")["ok"]
+
+    alice_state = state(alice)
+    carol_state = state(carol)
+    assert alice_state["lobby"]["spectators"] == {"users": [], "guestCount": 0}
+    assert carol_state["lobby"]["spectators"] == {"users": [], "guestCount": 0}
+    assert bob.get_received(mp.NS) == []
+    assert bob_tab2.get_received(mp.NS) == []
+
+    # Departed sockets stay detached and receive no subsequent table broadcasts.
+    for client in mp._clients.values():
+        if client.get("userId") == 101:
+            assert client.get("code") is None
+            assert client.get("token") is None
+
+    if target_status == "playing":
+        table["game"].update(turn=0, phase="bidding1", passes=0)
+        assert cmd(alice, "action", action={"type": "pass"}, revision=table["revision"])[
+            "ok"
+        ]
+        assert state(carol)["lobby"]["spectators"] == {"users": [], "guestCount": 0}
+        assert bob.get_received(mp.NS) == []
+        assert bob_tab2.get_received(mp.NS) == []

@@ -48,6 +48,42 @@ it("keeps spectators at the table and stops watching without conceding", async (
    expect(command.mock.calls.some(([data]) => data.type === "leave")).toBe(false);
 });
 
+it("does not flash the Leave the game modal while spectator unwatch is in flight", async () => {
+   let resolveUnwatch!: (value: { ok: boolean }) => void;
+   const command = vi.fn().mockImplementation((data: { type: string }) => {
+      if (data.type === "unwatch") {
+         return new Promise((resolve) => {
+            resolveUnwatch = resolve;
+         });
+      }
+      return Promise.resolve({ ok: true });
+   });
+   vi.mocked(useMultiplayer).mockReturnValue({
+      lobby: { code: "ABC234", status: "playing", seat: null, isHost: false } as Lobby,
+      game: newGame("easy", "Alice"),
+      connected: true,
+      error: "",
+      resumeCode: null,
+      command,
+   });
+   render(
+      <MemoryRouter initialEntries={["/game/multi-play/ABC234"]}>
+         <Routes>
+            <Route path="/game/multi-play/:code" element={<MultiplayerGame />} />
+            <Route path="/play" element={<p>Play menu</p>} />
+         </Routes>
+      </MemoryRouter>
+   );
+   fireEvent.click(screen.getByRole("button", { name: "Leave Game" }));
+   expect(command).toHaveBeenCalledWith({ type: "unwatch", code: "ABC234" });
+   expect(screen.queryByRole("dialog", { name: "Leave the game?" })).not.toBeInTheDocument();
+   expect(screen.queryByText(/A bot will take your seat/i)).not.toBeInTheDocument();
+   await act(async () => {
+      resolveUnwatch({ ok: true });
+   });
+   expect(await screen.findByText("Play menu")).toBeInTheDocument();
+});
+
 it("explains a game closed by concessions and offers a return to Play", () => {
    const command = vi.fn();
    vi.mocked(useMultiplayer).mockReturnValue({
