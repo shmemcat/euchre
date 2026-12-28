@@ -8,6 +8,7 @@ type TooltipProps = {
    onOpenChange?: (open: boolean) => void;
    side?: "top" | "right" | "bottom" | "left";
    sideOffset?: number;
+   contentClassName?: string;
 };
 
 const tooltipStyle: CSSProperties = {
@@ -29,6 +30,7 @@ export function Tooltip({
    onOpenChange,
    side = "top",
    sideOffset = 6,
+   contentClassName,
 }: TooltipProps) {
    return (
       <TooltipPrimitive.Provider delayDuration={0}>
@@ -41,7 +43,8 @@ export function Tooltip({
                   side={side}
                   sideOffset={sideOffset}
                   collisionPadding={12}
-                  style={tooltipStyle}
+                  className={contentClassName}
+                  style={contentClassName ? { zIndex: 9999 } : tooltipStyle}
                >
                   {content}
                </TooltipPrimitive.Content>

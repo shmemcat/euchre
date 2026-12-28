@@ -38,20 +38,23 @@ export function AchievementBadge({
          <Tooltip
             open={open}
             onOpenChange={setOpen}
+            sideOffset={10}
+            contentClassName={styles.tooltipCard}
             content={
                <div className={styles.tooltipContent}>
-                  {tierLabel && (
-                     <span className={styles.tooltipTier}>{tierLabel}</span>
-                  )}
-                  <span className={styles.tooltipName}>{name}</span>
-                  <span className={styles.tooltipDesc}>{desc}</span>
-                  {!hidden && achievement.flavorText && (
-                     <span className={styles.tooltipFlavor}>
-                        {achievement.flavorText}
+                  {tierLabel && tier && (
+                     <span
+                        className={`${styles.tooltipTier} ${styles[`tooltipTier_${tier}`]}`}
+                     >
+                        {tierLabel}
                      </span>
                   )}
+                  <strong className={styles.tooltipName}>{name}</strong>
+                  <span className={styles.tooltipDesc}>{desc}</span>
                   {!hidden && progress && (
-                     <span className={styles.tooltipDesc}>{progress}</span>
+                     <small className={styles.tooltipProgress}>
+                        {progress}
+                     </small>
                   )}
                </div>
             }
