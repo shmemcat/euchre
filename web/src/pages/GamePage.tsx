@@ -474,7 +474,9 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
          </div>
          {(s !== 0 || dealing || spectating) && (
             <div
-               className={`hidden-hand${dealing ? " deal-mini-hand" : ""}`}
+               className={`hidden-hand${
+                  dealing && !(s === 0 && spectating) ? " deal-mini-hand" : ""
+               }`}
                aria-label={
                   dealing
                      ? `Dealing to ${seatName(game, s)}`

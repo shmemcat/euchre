@@ -1010,7 +1010,7 @@
    position: relative;
    display: grid;
    grid-template-columns: var(--table-columns);
-   grid-template-rows: 72px auto;
+   grid-template-rows: minmax(72px, auto) auto;
    column-gap: var(--table-column-gap);
    max-width: var(--board-max-width);
    width: calc(100% - var(--board-inset));
@@ -1745,7 +1745,7 @@
    }
 
    .player-area {
-      grid-template-rows: clamp(44px, calc(4px + 6.3dvh), 72px) auto;
+      grid-template-rows: minmax(clamp(44px, calc(4px + 6.3dvh), 72px), auto) auto;
       margin-top: clamp(4px, calc(-4px + 1.3dvh), 12px);
    }
 

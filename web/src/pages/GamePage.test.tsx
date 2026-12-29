@@ -1866,4 +1866,65 @@ describe("Spectator UX regressions", () => {
       );
       expect(mobileCss).not.toMatch(/\.seat-0\s+\.deal-mini-hand\s*\{/);
    });
+
+   it("omits deal-mini-hand on Seat 0 when spectating a deal while keeping it for seated players", () => {
+      vi.useFakeTimers();
+      const spectatorView = board(
+         redactAll(
+            fixture({
+               dealer: 3,
+               turn: 0,
+               passes: 0,
+               seatNames: ["Alice", "Bob", "Carol", "Dan"],
+               teamNames: ["Team 1", "Team 2"],
+            })
+         ),
+         spectatorOnline()
+      );
+      const seat0Hand = spectatorView.container.querySelector(
+         ".seat-0 .hidden-hand"
+      );
+      expect(seat0Hand).toBeInTheDocument();
+      expect(seat0Hand).not.toHaveClass("deal-mini-hand");
+      expect(
+         spectatorView.container.querySelectorAll(".seat-0 .deal-hidden-card")
+      ).toHaveLength(5);
+      expect(
+         spectatorView.container.querySelectorAll(".deal-mini-hand")
+      ).toHaveLength(3);
+      act(() => vi.advanceTimersByTime(OPENING_DEAL_MS));
+      expect(
+         spectatorView.container.querySelector(".seat-0 .hidden-hand")
+      ).toBeInTheDocument();
+      expect(
+         spectatorView.container.querySelector(".seat-0 .deal-mini-hand")
+      ).not.toBeInTheDocument();
+      spectatorView.unmount();
+
+      const seatedView = board(fixture({ dealer: 3, turn: 0, passes: 0 }));
+      expect(
+         seatedView.container.querySelector(".seat-0 .hidden-hand")
+      ).toHaveClass("deal-mini-hand");
+      expect(
+         seatedView.container.querySelectorAll(".deal-mini-hand")
+      ).toHaveLength(4);
+   });
+
+   it("lets desktop .player-area Row 1 expand past 72px so spectator Seat 0 hidden hands do not collide", () => {
+      const css = readFileSync(
+         path.resolve(__dirname, "../styles/game-board.css"),
+         "utf8"
+      );
+      const laptopMedia = "@media (min-width: 769px) and (max-height: 990px)";
+      const laptopStart = css.indexOf(laptopMedia);
+      expect(laptopStart).toBeGreaterThan(-1);
+      const baseCss = css.slice(0, laptopStart);
+      const laptopCss = css.slice(laptopStart);
+      expect(baseCss).toMatch(
+         /\.player-area\s*\{[^}]*grid-template-rows:\s*minmax\(72px,\s*auto\)\s+auto;/
+      );
+      expect(laptopCss).toMatch(
+         /\.player-area\s*\{[^}]*grid-template-rows:\s*minmax\(clamp\(44px,\s*calc\(4px \+ 6\.3dvh\),\s*72px\),\s*auto\)\s+auto;/
+      );
+   });
 });
