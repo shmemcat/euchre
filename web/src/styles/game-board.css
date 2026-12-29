@@ -350,10 +350,11 @@
    --team-score-fill: var(--lightpink);
    --team-score-ink: var(--buttontext);
    --team-trick-border: var(--team-score-fill);
-   position: static;
-   grid-area: 1 / 1;
+   position: absolute;
+   grid-area: 1 / 1 / 2 / 2;
    align-self: center;
    justify-self: center;
+   left: auto;
    transform: translateY(calc(-1 * var(--scoreboard-vertical-offset)));
 }
 .team-score-emblem {

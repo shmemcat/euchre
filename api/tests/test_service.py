@@ -980,3 +980,111 @@ def test_malformed_websocket_upgrade_returns_400_and_never_leaks_eio_sessions(ap
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_malformed_polling_to_websocket_upgrade_on_existing_sid_returns_400(app):
+    import json
+    import threading
+    import time
+    import simple_websocket
+    from werkzeug.serving import make_server
+
+    sio = app.extensions["socketio"].server
+    eio = sio.eio
+    polling_path = "/socket.io/?EIO=4&transport=polling"
+
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        poll_status, poll_body = _raw_http_get(port, polling_path, {})
+        assert poll_status == 200
+        assert poll_body.startswith(b"0")
+        poll_sid = json.loads(poll_body[1:].decode("utf-8"))["sid"]
+        assert len(eio.sockets) == 1
+
+        upgrade_path = f"/socket.io/?EIO=4&transport=websocket&sid={poll_sid}"
+
+        # Missing Connection: Upgrade must return 400 immediately instead of blocking in socket.poll().
+        for headers in (
+            {"Upgrade": "websocket"},
+            {"Upgrade": "websocket", "Connection": "keep-alive"},
+        ):
+            status, body = _raw_http_get(port, upgrade_path, headers)
+            assert status == 400
+            assert b"Invalid websocket upgrade" in body
+            assert len(eio.sockets) == 1
+
+        # Missing or invalid Sec-WebSocket-* headers on an existing sid upgrade must return 400, not 500.
+        for headers in (
+            {"Upgrade": "websocket", "Connection": "Upgrade"},
+            {
+                "Upgrade": "websocket",
+                "Connection": "keep-alive, Upgrade",
+                "Sec-WebSocket-Version": "13",
+            },
+            {
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+            {
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Version": "99",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+        ):
+            status, body = _raw_http_get(port, upgrade_path, headers)
+            assert status == 400
+            assert b"Invalid websocket upgrade" in body
+            assert len(eio.sockets) == 1
+
+        # Even a transport=polling GET with Upgrade+Connection: Upgrade and bad Sec-WebSocket-* returns 400.
+        status, body = _raw_http_get(
+            port,
+            f"/socket.io/?EIO=4&transport=polling&sid={poll_sid}",
+            {"Upgrade": "websocket", "Connection": "Upgrade"},
+        )
+        assert status == 400
+        assert b"Invalid websocket upgrade" in body
+        assert len(eio.sockets) == 1
+
+        # The existing polling session remains healthy and can still perform a valid WS upgrade.
+        ws_upgrade = simple_websocket.Client.connect(
+            f"ws://127.0.0.1:{port}{upgrade_path}"
+        )
+        try:
+            ws_upgrade.send("2probe")
+            assert ws_upgrade.receive(timeout=3) == "3probe"
+            ws_upgrade.send("5")
+
+            # A duplicate WS upgrade attempt on the already-upgraded sid returns 400 (not 500).
+            dup_status, dup_body = _raw_http_get(
+                port,
+                upgrade_path,
+                {
+                    "Upgrade": "websocket",
+                    "Connection": "Upgrade",
+                    "Sec-WebSocket-Version": "13",
+                    "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+                },
+            )
+            assert dup_status == 400
+            assert b"Invalid websocket upgrade" in dup_body
+        finally:
+            ws_upgrade.close()
+
+        for _ in range(30):
+            if len(eio.sockets) == 0:
+                break
+            time.sleep(0.02)
+        assert len(eio.sockets) == 0
+    finally:
+        for sid, sock in list(eio.sockets.items()):
+            eio.sockets.pop(sid, None)
+            sock.close(wait=False, abort=True, reason=eio.reason.SERVER_DISCONNECT)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)

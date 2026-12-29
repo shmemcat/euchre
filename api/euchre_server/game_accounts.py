@@ -9,6 +9,7 @@ import json
 import secrets
 import sys
 import threading
+from urllib.parse import parse_qs
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -527,13 +528,79 @@ def install_engineio_guard(socketio, app):
     socket_cap_lock = app.extensions["game_socket_cap_lock"]
     connect_lock_tls = threading.local()
 
+    def bad_websocket_request(message="Invalid websocket upgrade"):
+        bad = eio._bad_request(message)
+        bad["headers"] = [
+            *bad["headers"],
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]
+        return bad
+
+    def send_bad_websocket_request(
+        environ, start_response, message="Invalid websocket upgrade"
+    ):
+        bad = bad_websocket_request(message)
+        cors_headers = []
+        if eio.cors_allowed_origins != []:
+            origin = environ.get("HTTP_ORIGIN")
+            allowed_origins = (
+                eio._cors_allowed_origins(environ) if origin else None
+            )
+            if not origin or allowed_origins is None or origin in allowed_origins:
+                cors_headers = eio._cors_headers(environ)
+        start_response(bad["status"], bad["headers"] + cors_headers)
+        return [bad["response"]]
+
+    original_eio_handle_request = eio.handle_request
+
+    def guarded_eio_handle_request(environ, start_response):
+        if environ.get("REQUEST_METHOD") == "GET":
+            query = parse_qs(environ.get("QUERY_STRING", ""))
+            sid = query["sid"][0] if "sid" in query else None
+            transport = query.get("transport", ["polling"])[0]
+            if sid is not None:
+                if transport == "websocket" and not _has_websocket_upgrade_headers(
+                    environ
+                ):
+                    return send_bad_websocket_request(environ, start_response)
+                upgrade_header = (environ.get("HTTP_UPGRADE") or "").lower()
+                if (
+                    _has_websocket_upgrade_headers(environ)
+                    or upgrade_header == "websocket"
+                ):
+                    with socket_cap_lock:
+                        sock = eio.sockets.get(sid)
+                    if sock is not None and (
+                        getattr(sock, "upgraded", False)
+                        or getattr(sock, "upgrading", False)
+                    ):
+                        return send_bad_websocket_request(
+                            environ, start_response
+                        )
+        response_started = False
+
+        def tracking_start_response(*args, **kwargs):
+            nonlocal response_started
+            response_started = True
+            return start_response(*args, **kwargs)
+
+        try:
+            return original_eio_handle_request(environ, tracking_start_response)
+        except WebSocketProtocolError:
+            if response_started:
+                raise
+            return send_bad_websocket_request(environ, start_response)
+
+    eio.handle_request = guarded_eio_handle_request
+
     original_eio_handle_connect = eio._handle_connect
 
     def guarded_eio_handle_connect(
         environ, start_response, transport, jsonp_index=None
     ):
         if transport == "websocket" and not _has_websocket_upgrade_headers(environ):
-            return eio._bad_request("Invalid websocket upgrade")
+            return bad_websocket_request()
         max_connections = int(app.config.get("MAX_SOCKET_CONNECTIONS", 96))
         socket_cap_lock.acquire()
         connect_lock_tls.held = True
@@ -572,7 +639,7 @@ def install_engineio_guard(socketio, app):
         except WebSocketProtocolError:
             failed = True
             if transport == "websocket":
-                return eio._bad_request("Invalid websocket upgrade")
+                return bad_websocket_request()
             raise
         except BaseException:
             failed = True

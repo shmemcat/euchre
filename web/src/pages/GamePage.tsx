@@ -176,6 +176,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
       paused || opening.busy || game !== currentGame || !!online?.disabled;
    const nudge = useInactivityNudge(
       !!online &&
+         !spectating &&
          !online.disabled &&
          !inputBlocked &&
          !!game &&
@@ -190,7 +191,8 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
          : ""
    );
    useTurnIndicator(
-      !!game &&
+      !spectating &&
+         !!game &&
          !inputBlocked &&
          game.turn === 0 &&
          (game.phase === "discard" || game.sittingOut !== 0) &&

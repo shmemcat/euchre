@@ -6,6 +6,7 @@ import { HelmetProvider } from "react-helmet-async";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PreferencesProvider } from "@/context/PreferencesContext";
+import { TurnSoundProvider } from "@/context/TurnSoundContext";
 import { useGame } from "@/context/GameContext";
 import { useAuth } from "@/context/AuthContext";
 import {
@@ -29,6 +30,15 @@ vi.mock("@/components/Navbar", () => ({
 }));
 const sound = vi.hoisted(() => ({ play: vi.fn() }));
 vi.mock("@/context/SoundContext", () => ({ useSound: () => sound }));
+const turnSoundPlay = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/turnSound", async (original) => ({
+   ...(await original<typeof import("@/lib/turnSound")>()),
+   createTurnSoundPlayer: () => ({
+      play: turnSoundPlay,
+      stop: vi.fn(),
+      setVolume: vi.fn(),
+   }),
+}));
 
 const takeAction = vi.fn();
 const concedeGame = vi.fn();
@@ -68,7 +78,9 @@ function board(game: Game, online?: Omit<OnlineGame, "game">) {
       <HelmetProvider>
          <MemoryRouter>
             <PreferencesProvider>
-               <GamePage online={online ? { ...online, game } : undefined} />
+               <TurnSoundProvider>
+                  <GamePage online={online ? { ...online, game } : undefined} />
+               </TurnSoundProvider>
             </PreferencesProvider>
          </MemoryRouter>
       </HelmetProvider>
@@ -556,6 +568,7 @@ beforeEach(() => {
    takeAction.mockReset();
    concedeGame.mockReset();
    sound.play.mockReset();
+   turnSoundPlay.mockReset();
    workers.length = 0;
    vi.stubGlobal("Worker", TestWorker);
 });
@@ -1910,21 +1923,84 @@ describe("Spectator UX regressions", () => {
       ).toHaveLength(4);
    });
 
-   it("lets desktop .player-area Row 1 expand past 72px so spectator Seat 0 hidden hands do not collide", () => {
+   it("keeps desktop .team-scoreboard-you out of Row 1 intrinsic sizing while allowing spectator Seat 0 hidden hands to expand Row 1", () => {
       const css = readFileSync(
          path.resolve(__dirname, "../styles/game-board.css"),
          "utf8"
       );
+      const mobileStart = css.indexOf("@media (max-width: 768px)");
       const laptopMedia = "@media (min-width: 769px) and (max-height: 990px)";
       const laptopStart = css.indexOf(laptopMedia);
-      expect(laptopStart).toBeGreaterThan(-1);
-      const baseCss = css.slice(0, laptopStart);
+      expect(mobileStart).toBeGreaterThan(-1);
+      expect(laptopStart).toBeGreaterThan(mobileStart);
+      const baseCss = css.slice(0, mobileStart);
+      const mobileCss = css.slice(mobileStart, laptopStart);
       const laptopCss = css.slice(laptopStart);
       expect(baseCss).toMatch(
-         /\.player-area\s*\{[^}]*grid-template-rows:\s*minmax\(72px,\s*auto\)\s+auto;/
+         /\.team-scoreboard-you\s*\{[^}]*position:\s*absolute;[^}]*grid-area:\s*1\s*\/\s*1\s*\/\s*2\s*\/\s*2;[^}]*align-self:\s*center;[^}]*justify-self:\s*center;[^}]*left:\s*auto;/
+      );
+      expect(baseCss).toMatch(
+         /\.player-area\s*\{[^}]*position:\s*relative;[^}]*grid-template-rows:\s*minmax\(72px,\s*auto\)\s+auto;/
       );
       expect(laptopCss).toMatch(
          /\.player-area\s*\{[^}]*grid-template-rows:\s*minmax\(clamp\(44px,\s*calc\(4px \+ 6\.3dvh\),\s*72px\),\s*auto\)\s+auto;/
       );
+      expect(mobileCss).toMatch(
+         /\.team-scoreboard-you\s*\{[^}]*top:\s*auto;[^}]*bottom:\s*20px;[^}]*left:\s*calc\(50% - var\(--mobile-side-offset\)\);[^}]*transform:\s*translateX\(-50%\);/
+      );
    });
+
+   it.each(["bidding1", "discard", "playing", "round_complete"] as const)(
+      "suppresses inactivity nudge and turn indicator for spectators during Seat 0's %s",
+      (phase) => {
+         vi.useFakeTimers();
+         accountUser = {
+            id: "spectator-user",
+            username: "Viewer",
+            turn_sound: { euchre: true },
+         } as unknown as ReturnType<typeof useAuth>["user"];
+         const baseGame = fixture({
+            phase,
+            turn: 0,
+            trump: phase === "bidding1" ? null : "s",
+            maker: phase === "bidding1" ? null : 0,
+            nextHandReady:
+               phase === "round_complete"
+                  ? [false, true, true, true]
+                  : undefined,
+            seatNames: ["Alice", "Bob", "Carol", "Dan"],
+            teamNames: ["Team 1", "Team 2"],
+         });
+
+         const spectatorView = board(redactAll(baseGame), spectatorOnline());
+         expect(turnSoundPlay).not.toHaveBeenCalled();
+         act(() => vi.advanceTimersByTime(15000));
+         expect(sound.play).not.toHaveBeenCalledWith("notification");
+         expect(
+            spectatorView.container.querySelector("main")
+         ).not.toHaveClass("inactivity-shake");
+         spectatorView.unmount();
+
+         const seatedView = board(baseGame, {
+            act: vi.fn(),
+            saved: true,
+            error: "",
+            isHost: false,
+            disabled: false,
+            onRematch: vi.fn(),
+            onLobby: vi.fn(),
+            onLeave: vi.fn(),
+         });
+         if (phase === "round_complete") {
+            expect(turnSoundPlay).not.toHaveBeenCalled();
+         } else {
+            expect(turnSoundPlay).toHaveBeenCalledOnce();
+         }
+         act(() => vi.advanceTimersByTime(15000));
+         expect(sound.play).toHaveBeenCalledWith("notification");
+         expect(seatedView.container.querySelector("main")).toHaveClass(
+            "inactivity-shake"
+         );
+      }
+   );
 });
