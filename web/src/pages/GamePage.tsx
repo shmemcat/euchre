@@ -352,7 +352,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
    const nextHandReady = !!online && !!game.nextHandReady?.[0];
    const dealing = opening.step?.kind === "deal";
    const dealingHint =
-      game.dealer === 0
+      game.dealer === 0 && !spectating
          ? "You are dealing…"
          : `${seatName(game, game.dealer)} is dealing…`;
    const deliveries = dealCards(game.dealer);
@@ -771,6 +771,7 @@ export default function GamePage({ online }: { online?: OnlineGame } = {}) {
                   step={opening.step}
                   board={boardRef}
                   paused={paused}
+                  spectating={spectating}
                />
                {(error || botError) && (
                   <p role="alert" className="inline-error">

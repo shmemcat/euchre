@@ -44,6 +44,8 @@ export function MatchInfo({
       };
    }, [open, onOpenChange]);
 
+   const team0 = game.teamNames?.[0] ?? "Us";
+   const team1 = game.teamNames?.[1] ?? "Them";
    const maker =
       game.maker === 0 && !game.spectating
          ? "You"
@@ -53,11 +55,14 @@ export function MatchInfo({
    return (
       <div className="match-info" ref={wrap}>
          <span id="match-context" className="sr-only">
-            Hand {game.handNumber}. Us {game.scores[0]}, Them {game.scores[1]}.{" "}
+            Hand {game.handNumber}. {team0} {game.scores[0]}, {team1}{" "}
+            {game.scores[1]}.{" "}
             {game.trump
                ? `${SUIT_NAMES[game.trump]} trump, ${maker}${
                     game.alone ? " alone" : " called"
-                 }. Tricks Us ${game.tricks[0]}, Them ${game.tricks[1]}.`
+                 }. Tricks ${team0} ${game.tricks[0]}, ${team1} ${
+                    game.tricks[1]
+                 }.`
                : `Bidding round ${game.phase === "bidding2" ? 2 : 1}.`}
          </span>
          <button
@@ -105,8 +110,7 @@ export function MatchInfo({
                   <div>
                      <dt>First to {game.target}</dt>
                      <dd>
-                        {game.teamNames?.[0] ?? "Us"} {game.scores[0]} ·{" "}
-                        {game.teamNames?.[1] ?? "Them"} {game.scores[1]}
+                        {team0} {game.scores[0]} · {team1} {game.scores[1]}
                      </dd>
                   </div>
                   <div>
@@ -144,7 +148,7 @@ export function MatchInfo({
                   <div>
                      <dt>Tricks this hand</dt>
                      <dd>
-                        Us {game.tricks[0]} · Them {game.tricks[1]}
+                        {team0} {game.tricks[0]} · {team1} {game.tricks[1]}
                      </dd>
                   </div>
                   <div>

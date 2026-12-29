@@ -56,7 +56,7 @@ export function openingSteps(
             seat: game.turn,
             suit: action.suit,
          });
-      else if (game.turn !== 0)
+      else if (game.turn !== 0 || game.spectating)
          steps.push({
             kind: "bid",
             duration: 1100 + OPENING_PAUSE_MS,
@@ -86,7 +86,7 @@ export function openingSteps(
             card: game.upCard,
             suit: action.suit,
          });
-         if (game.dealer === 0)
+         if (game.dealer === 0 && !game.spectating)
             steps.push({
                kind: "receive",
                duration: 100,

@@ -10,18 +10,24 @@ export function OpeningMotion({
    step,
    board,
    paused,
+   spectating = false,
 }: {
    step: OpeningStep | null;
    board: RefObject<HTMLElement | null>;
    paused: boolean;
+   spectating?: boolean;
 }) {
    const flight = useRef<HTMLDivElement>(null);
    const animation = useRef<Animation | null>(null);
    const sound = useSound();
    const play = useRef(sound.play);
    play.current = sound.play;
+   const localSeat =
+      !spectating &&
+      (step?.kind === "pickup" || step?.kind === "discard") &&
+      step.seat === 0;
    const flying =
-      step?.kind === "pickup" || (step?.kind === "discard" && step.seat !== 0);
+      step?.kind === "pickup" || (step?.kind === "discard" && !localSeat);
 
    useEffect(() => {
       if (flying) play.current("play");
@@ -44,7 +50,7 @@ export function OpeningMotion({
          seatHand && seatHand.getBoundingClientRect().width > 0
             ? seatHand
             : root.querySelector(`.seat-${step.seat} .player-seat-card`);
-      const hand = step.seat === 0 ? handCard : seatTarget;
+      const hand = localSeat ? handCard : seatTarget;
       const kitty = root.querySelector(".upcard-stack");
       const source = (
          step.kind === "pickup" ? kitty : hand
@@ -57,13 +63,13 @@ export function OpeningMotion({
       const width =
          step.kind === "pickup"
             ? source.width
-            : step.seat === 0
+            : localSeat
             ? source.width
             : 52;
       const height =
          step.kind === "pickup"
             ? source.height
-            : step.seat === 0
+            : localSeat
             ? source.height
             : 73;
       Object.assign(element.style, {
@@ -79,9 +85,9 @@ export function OpeningMotion({
          target.height / 2 -
          source.top -
          source.height / 2 -
-         (step.kind === "pickup" && step.seat === 0 ? 6 : 0);
+         (step.kind === "pickup" && localSeat ? 6 : 0);
       const scale =
-         step.kind === "pickup" && step.seat === 0
+         step.kind === "pickup" && localSeat
             ? (handCard?.offsetWidth || target.width) / width
             : step.kind === "discard"
             ? 0.7
@@ -92,7 +98,7 @@ export function OpeningMotion({
             ? new DOMMatrix(getComputedStyle(handTransform).transform)
             : null;
       const rotation =
-         step.kind === "pickup" && step.seat === 0
+         step.kind === "pickup" && localSeat
             ? matrix
                ? (Math.atan2(matrix.b, matrix.a) * 180) / Math.PI
                : 0
@@ -102,7 +108,7 @@ export function OpeningMotion({
             [
                { opacity: 1, transform: "translate(0, 0) scale(1)" },
                {
-                  opacity: step.kind === "pickup" && step.seat === 0 ? 1 : 0,
+                  opacity: step.kind === "pickup" && localSeat ? 1 : 0,
                   transform: reduced
                      ? "translate(0, 0)"
                      : `translate(${x}px, ${y}px) scale(${scale}) rotate(${rotation}deg)`,
@@ -121,7 +127,7 @@ export function OpeningMotion({
          animation.current?.cancel();
          animation.current = null;
       };
-   }, [step, board]);
+   }, [step, board, localSeat]);
 
    useEffect(() => {
       if (paused) animation.current?.pause();

@@ -329,4 +329,70 @@ describe("Multiplayer opening playback", () => {
       act(() => view.result.current.perform({ type: "pass" }));
       expect(view.actions).toHaveBeenCalledExactlyOnceWith({ type: "pass" });
    });
+
+   it("shows Seat 0 bid toasts and skips receive for spectators when Seat 0 deals", () => {
+      const redactAll = (game: Game): Game => ({
+         ...game,
+         spectating: true,
+         hands: game.hands.map((hand) =>
+            Array(hand.length).fill(null)
+         ) as unknown as Game["hands"],
+         kitty: [],
+      });
+      const initial: Game = {
+         ...fresh(),
+         spectating: true,
+         dealer: 0,
+         turn: 0,
+         passes: 1,
+      };
+      const actions = vi.fn();
+      let props = { game: redactAll(initial), paused: false, disabled: true };
+      const view = renderHook(
+         ({ game, paused, disabled }) =>
+            useMultiplayerOpeningSequence(game, actions, paused, disabled),
+         { initialProps: props }
+      );
+      const push = (next: Game) => {
+         props = { ...props, game: redactAll(next) };
+         view.rerender(props);
+      };
+
+      const passed = applyAction(initial, { type: "pass" });
+      push(passed);
+      expect(view.result.current.step).toMatchObject({
+         kind: "bid",
+         seat: 0,
+         text: "Passed",
+      });
+      advance(1250);
+      expect(view.result.current.step).toBeNull();
+
+      const ordered = call(passed);
+      const discarded = applyAction(ordered, {
+         type: "discard",
+         card: ordered.hands[0][0],
+      });
+      push(ordered);
+      push(discarded);
+      expect(view.result.current.step).toMatchObject({
+         kind: "bid",
+         seat: 1,
+         text: "Ordered Up",
+      });
+      advance(1250);
+      expect(view.result.current.step).toMatchObject({
+         kind: "pickup",
+         seat: 0,
+      });
+      advance(550);
+      expect(view.result.current.step).toMatchObject({
+         kind: "discard",
+         seat: 0,
+         card: null,
+      });
+      advance(400);
+      expect(view.result.current.step).toBeNull();
+      expect(view.result.current.game?.phase).toBe("playing");
+   });
 });

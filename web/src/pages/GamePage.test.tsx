@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HelmetProvider } from "react-helmet-async";
@@ -1725,4 +1727,143 @@ describe("SpectatorsBox integration in GamePage", () => {
          expect(specTrigger).not.toHaveFocus();
       }
    );
+});
+
+describe("Spectator UX regressions", () => {
+   const spectatorOnline = (): Omit<OnlineGame, "game"> => ({
+      spectating: true,
+      act: takeAction,
+      saved: true,
+      error: "",
+      isHost: false,
+      disabled: false,
+      onRematch: vi.fn(),
+      onLobby: vi.fn(),
+      onLeave: vi.fn(),
+   });
+
+   const redactAll = (game: Game): Game => ({
+      ...game,
+      spectating: true,
+      hands: game.hands.map((hand) =>
+         Array(hand.length).fill(null)
+      ) as unknown as Game["hands"],
+      kitty: [],
+   });
+
+   it("announces Seat 0's name rather than 'You are dealing…' while spectating a Seat 0 deal", () => {
+      vi.useFakeTimers();
+      const game = redactAll(
+         fixture({
+            playerName: "Alice",
+            dealer: 0,
+            turn: 1,
+            passes: 0,
+            seatNames: ["Alice", "Bob", "Carol", "Dan"],
+            teamNames: ["Team 1", "Team 2"],
+         })
+      );
+      board(game, spectatorOnline());
+      expect(screen.getByRole("status")).toHaveTextContent("Alice is dealing…");
+      expect(screen.queryByText("You are dealing…")).not.toBeInTheDocument();
+      expect(document.querySelector(".phase-hint")).toHaveTextContent(
+         "Alice is dealing…"
+      );
+   });
+
+   it("keeps 'You are dealing…' for the local Seat 0 dealer when not spectating", () => {
+      vi.useFakeTimers();
+      board(fixture({ dealer: 0, turn: 1, passes: 0 }));
+      expect(screen.getByRole("status")).toHaveTextContent("You are dealing…");
+   });
+
+   it("uses custom team names in MatchInfo context and tricks instead of hardcoded Us / Them", () => {
+      const game = redactAll(
+         fixture({
+            playerName: "Alice",
+            phase: "playing",
+            trump: "h",
+            maker: 0,
+            scores: [4, 2],
+            tricks: [3, 1],
+            seatNames: ["Alice", "Bob", "Carol", "Dan"],
+            teamNames: ["Team 1", "Team 2"],
+         })
+      );
+      board(game, spectatorOnline());
+      const trigger = screen.getByRole("button", { name: "Match details" });
+      expect(trigger).toHaveAccessibleDescription(
+         "Hand 1. Team 1 4, Team 2 2. hearts trump, Alice called. Tricks Team 1 3, Team 2 1."
+      );
+      fireEvent.click(trigger);
+      const panel = screen.getByRole("region", { name: "Match details" });
+      expect(within(panel).getByText("Team 1 4 · Team 2 2")).toBeInTheDocument();
+      expect(within(panel).getByText("Team 1 3 · Team 2 1")).toBeInTheDocument();
+      expect(within(panel).queryByText(/\b(Us|Them)\b/)).not.toBeInTheDocument();
+   });
+
+   it("shows Seat 0 bid toast, flies upcard pickup to Seat 0, and flies Seat 0's discard back to kitty for spectators", () => {
+      vi.useFakeTimers();
+      const base: Game = {
+         ...newGame("easy", "Alice", () => 0.84),
+         spectating: true,
+         dealer: 0,
+         turn: 0,
+         passes: 1,
+         seatNames: ["Alice", "Bob", "Carol", "Dan"],
+         teamNames: ["Team 1", "Team 2"],
+      };
+      const view = board(redactAll(base), spectatorOnline());
+      const passed = applyAction(base, { type: "pass" });
+      view.update(redactAll(passed));
+      expect(
+         view.container.querySelector(".seat-0 .bid-toast")
+      ).toHaveTextContent("Passed");
+      act(() => vi.advanceTimersByTime(1250));
+      expect(
+         view.container.querySelector(".seat-0 .bid-toast")
+      ).not.toBeInTheDocument();
+
+      const ordered = applyAction(passed, {
+         type: "call",
+         suit: suitOf(passed.upCard),
+         alone: false,
+      });
+      const discarded = applyAction(ordered, {
+         type: "discard",
+         card: ordered.hands[0][0],
+      });
+      view.update(redactAll(ordered));
+      view.update(redactAll(discarded));
+      expect(
+         view.container.querySelector(".seat-1 .bid-toast")
+      ).toHaveTextContent("Ordered Up");
+      act(() => vi.advanceTimersByTime(1250));
+      expect(document.querySelector(".opening-flight")).toBeInTheDocument();
+      expect(document.querySelector(".kitty-picking-up")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(550));
+      expect(document.querySelector(".opening-flight img")).toHaveAttribute(
+         "src",
+         "/cards/back.svg"
+      );
+      expect(
+         document.querySelector(".opening-flight .euchre-card")
+      ).not.toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(400));
+      expect(document.querySelector(".opening-flight")).not.toBeInTheDocument();
+   });
+
+   it("anchors Seat 0's hidden hand at the bottom on mobile viewports during bidding and discard", () => {
+      const css = readFileSync(
+         path.resolve(__dirname, "../styles/game-board.css"),
+         "utf8"
+      );
+      const mobileStart = css.indexOf("@media (max-width: 768px)");
+      expect(mobileStart).toBeGreaterThan(-1);
+      const mobileCss = css.slice(mobileStart);
+      expect(mobileCss).toMatch(
+         /\.seat-0\s+\.hidden-hand\s*\{[^}]*top:\s*auto;[^}]*bottom:\s*64px;/
+      );
+      expect(mobileCss).not.toMatch(/\.seat-0\s+\.deal-mini-hand\s*\{/);
+   });
 });

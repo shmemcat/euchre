@@ -8,7 +8,12 @@ import {
    type Action,
    type Game,
 } from "@/game/engine";
-import { GOING_ALONE_NOTICE_MS, OPENING_DEAL_MS, useOpeningSequence } from "./useOpeningSequence";
+import {
+   GOING_ALONE_NOTICE_MS,
+   OPENING_DEAL_MS,
+   openingSteps,
+   useOpeningSequence,
+} from "./useOpeningSequence";
 
 const sound = vi.hoisted(() => ({ play: vi.fn() }));
 vi.mock("@/context/SoundContext", () => ({ useSound: () => sound }));
@@ -252,5 +257,61 @@ describe("Opening sequence", () => {
       view.unmount();
       advance(3000);
       expect(view.actions).not.toHaveBeenCalled();
+   });
+
+   it("emits Seat 0 bid toasts and omits local-hand receive steps while spectating", () => {
+      const base: Game = {
+         ...fresh(),
+         spectating: true,
+         dealer: 0,
+         turn: 0,
+         passes: 0,
+      };
+      expect(openingSteps(base, { type: "pass" })).toEqual([
+         expect.objectContaining({ kind: "bid", seat: 0, text: "Passed" }),
+      ]);
+
+      const upSuit = suitOf(base.upCard);
+      expect(
+         openingSteps(base, { type: "call", suit: upSuit, alone: false })
+      ).toEqual([
+         expect.objectContaining({ kind: "bid", seat: 0, text: "Ordered Up" }),
+         expect.objectContaining({
+            kind: "pickup",
+            seat: 0,
+            card: base.upCard,
+            suit: upSuit,
+         }),
+      ]);
+
+      const otherSuit = upSuit === "h" ? "s" : "h";
+      expect(
+         openingSteps(
+            { ...base, phase: "bidding2" },
+            { type: "call", suit: otherSuit, alone: false }
+         )
+      ).toEqual([
+         expect.objectContaining({
+            kind: "bid",
+            seat: 0,
+            suit: otherSuit,
+            text: otherSuit === "s" ? "spades" : "hearts",
+         }),
+      ]);
+
+      expect(
+         openingSteps(
+            { ...base, turn: 1, passes: 1 },
+            { type: "call", suit: upSuit, alone: false }
+         )
+      ).toEqual([
+         expect.objectContaining({ kind: "bid", seat: 1, text: "Ordered Up" }),
+         expect.objectContaining({
+            kind: "pickup",
+            seat: 0,
+            card: base.upCard,
+            suit: upSuit,
+         }),
+      ]);
    });
 });
